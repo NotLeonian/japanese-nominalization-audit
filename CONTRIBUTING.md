@@ -104,9 +104,11 @@ with GitHub rendering. Markdown source-line links such as `?plain=1#L10` are
 checked against the target file's line range instead. Fragments for other file
 formats and browser text-fragment directives such as `#:~:text=example` are not
 checked. The CommonMark parser also handles tables and footnotes. The
-checker inspects links and images in footnote text and raw HTML, skips
-remote URLs, and ignores the links generated for footnote markers. The suite
-does not replace the behavioral checks below.
+checker inspects links and images in footnote text and raw HTML. It checks
+each local image in an `img` or `source` element's `srcset` as well as the
+`img` element's `src`. For duplicate HTML attributes, only the first value
+counts. The checker skips remote URLs and links generated for footnote
+markers. The suite does not replace the behavioral checks below.
 
 The requirements file also pins Ruff, mypy, and Pyright. Run the Python checks
 from the repository root after installing it:

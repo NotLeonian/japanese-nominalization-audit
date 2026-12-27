@@ -7,7 +7,7 @@ import tomllib
 import unicodedata
 import unittest
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import chdir
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -379,6 +379,40 @@ class MarkdownDestination:
     is_hyperlink: bool
 
 
+def iter_srcset_urls(value: str) -> Iterator[str]:
+    """Extract candidate URLs without interpreting image widths or densities."""
+    # https://html.spec.whatwg.org/multipage/images.html#parse-a-srcset-attribute
+    whitespace = " \t\n\f\r"
+    separators = whitespace + ","
+    pos = 0
+    while pos < len(value):
+        while pos < len(value) and value[pos] in separators:
+            pos += 1
+        if pos == len(value):
+            return
+
+        # A comma inside a URL (including a data URI) belongs to the URL.
+        start = pos
+        while pos < len(value) and value[pos] not in whitespace:
+            pos += 1
+        url = value[start:pos]
+        yield url.rstrip(",")
+        if url.endswith(","):
+            continue
+
+        # Skip descriptors up to the next comma outside parentheses.
+        in_parens = False
+        while pos < len(value):
+            char = value[pos]
+            pos += 1
+            if char == "(":
+                in_parens = True
+            elif char == ")":
+                in_parens = False
+            elif char == "," and not in_parens:
+                break
+
+
 class MarkdownDestinationHTMLParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -390,28 +424,25 @@ class MarkdownDestinationHTMLParser(HTMLParser):
         tag: str,
         attrs: list[tuple[str, str | None]],
     ) -> None:
+        # HTML retains the first occurrence, even if it has no value.
+        seen = set()
         for name, value in attrs:
-            if value and tag == "a" and name == "name":
-                self.anchors.add(value)
-
-        destination_attribute = {
-            "a": "href",
-            "img": "src",
-        }.get(tag)
-        if destination_attribute is None:
-            return
-
-        for name, value in attrs:
-            if name != destination_attribute:
+            if name in seen:
                 continue
-            if value is not None:
-                self.destinations.append(
-                    MarkdownDestination(
-                        target=value,
-                        is_hyperlink=tag == "a",
-                    )
+            seen.add(name)
+            if value is None:
+                continue
+            if tag == "a" and name == "name" and value:
+                self.anchors.add(value)
+            elif tag == "a" and name == "href":
+                self.destinations.append(MarkdownDestination(value, is_hyperlink=True))
+            elif tag == "img" and name == "src":
+                self.destinations.append(MarkdownDestination(value, is_hyperlink=False))
+            elif tag in {"img", "source"} and name == "srcset":
+                self.destinations.extend(
+                    MarkdownDestination(url, is_hyperlink=False)
+                    for url in iter_srcset_urls(value)
                 )
-            return
 
 
 def iter_markdown_destinations(markdown):
@@ -435,6 +466,19 @@ def iter_markdown_destinations(markdown):
 def iter_markdown_link_destinations(markdown):
     for destination in iter_markdown_destinations(markdown):
         yield destination.target
+
+
+def readme_commands_and_prompts(markdown: str) -> tuple[set[str], set[str]]:
+    commands: set[str] = set()
+    prompts: set[str] = set()
+    for token in MARKDOWN_PARSER.parse(markdown):
+        if token.type != "fence":
+            continue
+        if token.info == "console":
+            commands.update(token.content.splitlines())
+        elif token.info == "text":
+            prompts.update(token.content.splitlines()[:1])
+    return commands, prompts
 
 
 def markdown_inline_text(tokens):
@@ -1188,28 +1232,22 @@ class DocumentationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.paths = repository_paths(ROOT)
 
+    def test_empty_text_fences_do_not_supply_prompts(self) -> None:
+        markdown = "```text\n```\n\n```text\n$skill\nReview this text.\n```\n"
+        _, prompts = readme_commands_and_prompts(markdown)
+        self.assertEqual(prompts, {"$skill"})
+
     def test_documented_installation_and_invocations(self) -> None:
         for readme in (ROOT / "README.md", ROOT / "README.ja.md"):
             with self.subTest(readme=readme.name):
                 markdown = read_markdown(readme, self.paths).removeprefix("\ufeff")
-                tokens = MARKDOWN_PARSER.parse(markdown)
+                commands, prompts = readme_commands_and_prompts(markdown)
                 links = set(iter_markdown_link_destinations(markdown))
                 self.assertIn((SKILL / "SKILL.md").relative_to(ROOT).as_posix(), links)
                 self.assertIn(
                     "https://github.com/NotLeonian/japanese-verb-collocation-audit",
                     links,
                 )
-                commands = {
-                    line
-                    for token in tokens
-                    if token.type == "fence" and token.info == "console"
-                    for line in token.content.splitlines()
-                }
-                prompts = {
-                    token.content.splitlines()[0]
-                    for token in tokens
-                    if token.type == "fence" and token.info == "text"
-                }
                 self.assertIn(f"codex plugin add {NAME}@{NAME}", commands)
                 self.assertIn(
                     f"rsync -a --checksum --delete {SKILL.relative_to(ROOT).as_posix()}/ "
@@ -1824,6 +1862,61 @@ Inline <A HREF=docs/inline.html>link</A> and
             ],
         )
 
+    def test_srcset_preserves_url_commas_and_skips_descriptors(self):
+        markdown = """
+<picture>
+  <source srcset="small.png 320w,large.png 640w">
+  <img src="fallback.png" srcset="data:image/png;base64,AAAA 1x,
+       light,dark.png 2x, https://example.com/large.png 3x">
+</picture>
+
+<img srcset="one.png, two.png 2x" SRCSET="duplicate.png">
+"""
+        self.assertEqual(
+            list(iter_markdown_destinations(markdown)),
+            [
+                MarkdownDestination(url, is_hyperlink=False)
+                for url in (
+                    "small.png",
+                    "large.png",
+                    "fallback.png",
+                    "data:image/png;base64,AAAA",
+                    "light,dark.png",
+                    "https://example.com/large.png",
+                    "one.png",
+                    "two.png",
+                )
+            ],
+        )
+
+    def test_srcset_candidates_must_belong_to_the_git_inventory(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            init_fixture_repository(root)
+            (root / ".gitignore").write_text("ignored.png\n", encoding="utf-8")
+            (root / "ignored.png").touch()
+            (root / "light.png").touch()
+            page = root / "README.md"
+            page.write_text(
+                '<img src="light.png" srcset="data:image/png;base64,AAAA 1x, light.png 2x">',
+                encoding="utf-8",
+            )
+            assert_local_markdown_links_resolve(self, [page], root)
+            for markup, target in (
+                (
+                    '<picture><source srcset="dark.png"><img src="light.png"></picture>',
+                    "dark.png",
+                ),
+                (
+                    '<img src="light.png" srcset="light.png 1x, ignored.png 2x">',
+                    "ignored.png",
+                ),
+            ):
+                with self.subTest(markup=markup):
+                    page.write_text(markup, encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, re.escape(target)):
+                        assert_local_markdown_links_resolve(self, [page], root)
+
     def test_markdown_link_parser_ignores_raw_html_literal_blocks(self):
         for tag in ("pre", "script", "style", "textarea"):
             with self.subTest(tag=tag):
@@ -1991,6 +2084,8 @@ Setext Heading
 
 <a name="custom anchor"></a>
 <a name="literal%20anchor"></a>
+<a name="one" NAME="two"></a>
+<a name="" name="three"></a>
 """,
                 encoding="utf-8",
             )
@@ -2004,6 +2099,7 @@ Setext Heading
 [encoded Unicode](target.MD#%E6%97%A5%E6%9C%AC%E8%AA%9E%E3%81%AE%E8%A6%8B%E5%87%BA%E3%81%97)
 [custom anchor](target.MD#custom%20anchor)
 [literal percent anchor](target.MD#literal%20anchor)
+[first attribute](target.MD#one)
 [document top](target.MD#TOP)
 [source line](target.MD?plain=1#L2)
 [source line range](target.MD?view=source&plain=%31#L1-L4)
@@ -2025,6 +2121,8 @@ Setext Heading
 
             broken_targets = (
                 ("target.MD#tesing", "does not match"),
+                ("target.MD#two", "does not match"),
+                ("target.MD#three", "does not match"),
                 ("#sorce-section", "does not match"),
                 (
                     "target.MD?plain=1#target-section",
