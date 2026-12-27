@@ -6,10 +6,10 @@
 for reviewing nominalization and compressed noun expressions in Japanese
 technical documentation.
 
-The skill remains inactive unless the user explicitly invokes
-`$japanese-nominalization-audit`. Drafting or editing Japanese prose, referring
-to the skill in plain text, or merely discussing, maintaining, installing, or
-configuring it does not start an audit.
+The [skill](plugin/skills/japanese-nominalization-audit/SKILL.md) remains
+inactive unless the user explicitly selects it. Drafting or editing Japanese
+prose, referring to the skill in plain text, or merely discussing, maintaining,
+installing, or configuring it does not start an audit.
 
 When the skill is active, it directs the agent to preserve events, states,
 conditions, and causal relations as clauses instead of hiding them inside ad
@@ -52,28 +52,62 @@ separate compatibility decision.
 
 ## Installation
 
-Clone the repository, register its absolute path as a local marketplace, and
-install the plugin:
+Clone the repository and choose either the plugin or the standalone skill.
+The examples use Bash or Zsh.
 
 ```console
 git clone https://github.com/NotLeonian/japanese-nominalization-audit.git
-codex plugin marketplace add /absolute/path/to/japanese-nominalization-audit
+cd japanese-nominalization-audit
+```
+
+### Plugin
+
+Register the repository root as a local marketplace and install the plugin.
+
+```console
+codex plugin marketplace add "$PWD"
 codex plugin add japanese-nominalization-audit@japanese-nominalization-audit
 ```
 
-Start a new Codex thread after installation so that the skill is loaded.
+Codex copies everything in `plugin/` into its cache, including files ignored
+by Git. Keep local files such as `.env` and `.venv/` outside that directory.
 
-To install only the skill, copy the complete skill directory so that its
-explicit-invocation policy is included:
+If you installed version 0.1.0 from a working tree, its cache may contain a
+copy of the entire checkout. After updating the checkout, remove the old
+plugin and reinstall it from the registered marketplace.
+
+```console
+codex plugin remove japanese-nominalization-audit@japanese-nominalization-audit
+codex plugin add japanese-nominalization-audit@japanese-nominalization-audit
+```
+
+### Standalone skill
+
+Run these commands from the repository root to install or update the skill,
+including the explicit invocation policy in `agents/openai.yaml`.
+
+Back up any local edits first. The command overwrites changed files and
+deletes files absent from the source. If the destination is a symlink,
+update its target directly instead of running this command.
 
 ```console
 mkdir -p "$HOME/.agents/skills"
-cp -R /absolute/path/to/japanese-nominalization-audit/skills/japanese-nominalization-audit "$HOME/.agents/skills/"
+rsync -a --checksum --delete plugin/skills/japanese-nominalization-audit/ "$HOME/.agents/skills/japanese-nominalization-audit/"
 ```
 
 ## Usage
 
-Invoke the skill and specify when to audit and which text to examine:
+Start a new Codex thread after installation. Select the skill and specify
+when to audit, which text to examine, and whether to edit it. For the plugin,
+use the qualified name.
+
+```text
+$japanese-nominalization-audit:japanese-nominalization-audit
+
+Review the current changes to README.ja.md now. Suggest corrections without editing the file.
+```
+
+For the standalone skill, use the short name.
 
 ```text
 $japanese-nominalization-audit
@@ -81,12 +115,10 @@ $japanese-nominalization-audit
 Review README.ja.md now and repair unclear nominalization in that file.
 ```
 
-The skill must not be selected automatically. In Codex, include
-`$japanese-nominalization-audit` in the prompt to invoke it. A task involving
-Japanese READMEs, specifications, ADRs, design documents, operational guides,
-release notes, or explanatory comments does not authorize this audit by
-itself. A plain-language request that does not include
-`$japanese-nominalization-audit` is not an explicit invocation.
+The skill must not be selected automatically. A task involving Japanese
+READMEs, specifications, ADRs, design documents, operational guides, release
+notes, or explanatory comments does not authorize this audit by itself. A
+plain-language request alone does not select the skill.
 
 The user's instructions determine the timing and boundary of the audit. A
 request to review current changes covers only that text. Existing documents,
@@ -98,6 +130,27 @@ not authorize edits.
 Generated artifacts, vendored material, archived snapshots, and quotations
 are excluded. Any source template or generator correction must also fall
 within the authorized editing scope.
+
+### Using both audits
+
+[japanese-verb-collocation-audit](https://github.com/NotLeonian/japanese-verb-collocation-audit)
+checks how verbs combine with subjects, objects, particles, and other
+complements. Each skill works independently. To request both reviews,
+install and select both skills. For two standalone installations, use
+the following prompt.
+
+```text
+$japanese-nominalization-audit $japanese-verb-collocation-audit
+
+Review the current changes to README.ja.md now. Correct unclear noun chains and inappropriate verb choices.
+```
+
+Unless you specify another order, the first audit expands unclear noun
+phrases. The second checks both existing verbs and those introduced by the
+rewrite. For example, suppose a device lights a warning lamp and sounds a
+buzzer when it detects a sensor fault. The first audit makes the condition
+explicit. The second checks whether the description uses a separate verb for
+the buzzer, since only the lamp can light up. See the [Japanese example](README.ja.md#japanese-verb-collocation-audit-%E3%81%A8%E4%BD%B5%E7%94%A8%E3%81%99%E3%82%8B).
 
 ## Limitations
 
@@ -145,40 +198,41 @@ Validate the JSON files and inspect the Markdown and skill content before
 publishing:
 
 ```console
-python3 -m json.tool .codex-plugin/plugin.json
+python3 -m json.tool plugin/.codex-plugin/plugin.json
 python3 -m json.tool .agents/plugins/marketplace.json
-python3 ~/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py .
 git diff --check
 ```
 
-The plugin validator depends on Codex system skill files and their Python
-dependencies. It is optional when those files are unavailable. It also checks
-the bundled skill manifest.
-
-Validation confirms the static plugin and skill structure. It does not
-simulate an agent, establish Japanese terminology, or prove that an agent will
-follow the skill correctly. Behavioral review should include both problematic
-phrases and established terms that must remain unchanged.
+These commands check JSON syntax and flag whitespace errors in the diff.
+The tests below check the plugin and skill structure. Behavioral review
+should include both problematic phrases and established terms that must
+remain unchanged.
 
 ## Testing
 
-Run the repository test suite from the root of a Git working tree. The suite
-uses Git and the Python packages pinned in `tests/requirements.txt`. Install
-the packages before running the tests:
+Create and activate a Python 3.13 virtual environment at `.venv` in the
+root of the Git working tree, then run the following commands.
 
 ```console
 python -m pip install --disable-pip-version-check -r tests/requirements.txt
 python -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-The tests validate the JSON files, cross-check the plugin and marketplace
-metadata, verify skill discovery and the core
-`japanese-nominalization-audit` instructions, verify the Python check
-configuration, and check local links in tracked and non-ignored untracked files
-with `.md` or `.markdown` filename extensions throughout the working tree;
-extension matching is case-insensitive. For hyperlinks to Markdown documents,
-the tests also verify nonempty fragments against generated heading anchors and
-explicit `<a name>` custom anchors. Heading anchors are generated locally from
+The tests check that `plugin/` contains only the manifest, skill definition,
+and invocation policy. They validate the JSON files, cross-check the plugin
+and marketplace metadata, verify skill discovery, and check the core
+instructions and Python configuration.
+
+The suite checks local links in tracked and non-ignored untracked files
+with `.md` or `.markdown` filename extensions throughout the working tree.
+Extension matching is case-insensitive. Local links must point to a tracked
+or non-ignored untracked file present in the working tree, or a directory
+containing such a file. The same rule applies to symlinks and each
+intermediate directory.
+
+For hyperlinks to Markdown documents, the tests also verify nonempty fragments
+against generated heading anchors and explicit `<a name>` custom anchors.
+Heading anchors are generated locally from
 GitHub's documented rules for case, whitespace, punctuation, markup, and
 duplicate headings. This is not a live comparison with GitHub rendering, so
 future GitHub changes and uncommon Unicode edge cases may differ. GitHub
@@ -187,11 +241,10 @@ target file's line range instead of its heading anchors. Fragments for other
 file formats and browser text-fragment directives such as `#:~:text=example`
 are outside this check.
 
-The tests validate the repository structure and static instruction contract;
-they do not simulate an agent, determine whether Japanese terminology is
-established, or prove that an agent will follow the skill. Link parsing follows
-the CommonMark preset provided by `markdown-it-py`; syntax that requires a
-separate Markdown extension is not enabled.
+The link checks use the CommonMark preset in `markdown-it-py` with tables
+and footnotes enabled. The tests do not simulate an agent, determine whether
+Japanese terminology is established, or prove that an agent will follow the
+skill.
 
 The GitHub Actions workflow runs automatically for pull requests and pushes to
 `main`. Pushes to non-`main` pull request branches therefore produce only the
@@ -201,7 +254,7 @@ macOS, and Ubuntu with Python 3.13.
 
 The contributor-facing Ruff, mypy, and Pyright commands are documented in
 [CONTRIBUTING.md](CONTRIBUTING.md). The requirements file pins those tools as
-well as the package used to parse Markdown.
+well as the packages used to parse Markdown.
 
 ## Repository Layout
 
@@ -213,13 +266,14 @@ japanese-nominalization-audit/
 ├── .agents/
 │   └── plugins/
 │       └── marketplace.json
-├── .codex-plugin/
-│   └── plugin.json
-├── skills/
-│   └── japanese-nominalization-audit/
-│       ├── agents/
-│       │   └── openai.yaml
-│       └── SKILL.md
+├── plugin/
+│   ├── .codex-plugin/
+│   │   └── plugin.json
+│   └── skills/
+│       └── japanese-nominalization-audit/
+│           ├── agents/
+│           │   └── openai.yaml
+│           └── SKILL.md
 ├── tests/
 │   ├── pyproject.toml
 │   ├── requirements.txt

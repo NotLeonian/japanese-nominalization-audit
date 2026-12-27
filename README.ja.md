@@ -4,7 +4,7 @@
 
 `japanese-nominalization-audit` は、日本語の技術文書に含まれる過度な名詞化や、関係が分かりにくい名詞の連なりを調べるための Agent Skill を収録した Codex プラグインです。
 
-このスキルは、ユーザーが `$japanese-nominalization-audit` を指定して明示的に呼び出した場合にのみ有効になります。
+このスキルは、ユーザーが明示的に呼び出した場合にのみ有効になります。
 日本語の文章を作成または編集していること、通常の文章でスキル名に言及していること、またはこのスキルについて説明、保守、インストール、設定していることだけでは、監査を開始しません。
 
 このスキルを有効にすると、出来事、状態、条件、因果関係などを即席の複合名詞へ押し込まず、必要に応じて節として書くようエージェントに指示します。
@@ -35,26 +35,62 @@
 
 ## インストール
 
-リポジトリを取得し、その絶対パスをローカルのマーケットプレイスとして登録してから、プラグインをインストールします。
+リポジトリを取得したら、プラグインをインストールするか、スキルだけをインストールするかを選んでください。
+以下は Bash や Zsh で実行する例です。
 
 ```console
 git clone https://github.com/NotLeonian/japanese-nominalization-audit.git
-codex plugin marketplace add /absolute/path/to/japanese-nominalization-audit
+cd japanese-nominalization-audit
+```
+
+### プラグインをインストールする
+
+リポジトリのルートをローカルのマーケットプレイスとして登録し、プラグインをインストールします。
+
+```console
+codex plugin marketplace add "$PWD"
 codex plugin add japanese-nominalization-audit@japanese-nominalization-audit
 ```
 
-インストールした後は、新しい Codex スレッドを開始してスキルを読み込んでください。
+Codex は、Git が無視しているファイルも含め、`plugin/` の中身をすべてキャッシュにコピーします。
+`.env` や `.venv/` などは `plugin/` の外に置いてください。
 
-スキルだけを使う場合は、明示的な呼び出しを要求するポリシーも含まれるように、スキルのディレクトリ全体をローカルの Agent Skills ディレクトリへコピーします。
+バージョン `0.1.0` のプラグインをローカルの作業ツリーからインストールした場合は、作業ツリー全体がキャッシュに残っている可能性があります。
+リポジトリを更新した後、次のコマンドで古いプラグインを削除し、登録済みのマーケットプレイスからインストールし直してください。
+
+```console
+codex plugin remove japanese-nominalization-audit@japanese-nominalization-audit
+codex plugin add japanese-nominalization-audit@japanese-nominalization-audit
+```
+
+### スキルだけをインストールする
+
+スキルだけをインストールする場合も、インストール済みのスキルを更新する場合も、リポジトリのルートで次のコマンドを実行します。
+`agents/openai.yaml` も一緒にコピーします。
+このファイルには、スキルが自動で選択されないようにする設定があります。
+
+`rsync` は、インストール先で編集したファイルを上書きし、コピー元にないファイルを削除します。
+残したい変更がある場合は、あらかじめバックアップを取ってください。
+インストール先がシンボリックリンクの場合は、このコマンドを実行せずにリンク先を直接更新してください。
 
 ```console
 mkdir -p "$HOME/.agents/skills"
-cp -R /absolute/path/to/japanese-nominalization-audit/skills/japanese-nominalization-audit "$HOME/.agents/skills/"
+rsync -a --checksum --delete plugin/skills/japanese-nominalization-audit/ "$HOME/.agents/skills/japanese-nominalization-audit/"
 ```
 
 ## 使い方
 
-スキルを指定し、監査を行うタイミングと対象を伝えます。
+インストールした後は、新しい Codex スレッドを開始してください。
+スキルを指定し、いつ、どの文章を確認するか、修正も行うかを伝えます。
+プラグインとしてインストールした場合の例を示します。
+
+```text
+$japanese-nominalization-audit:japanese-nominalization-audit
+
+今、README.ja.md の今回の差分だけを確認し、分かりにくい名詞化があれば修正案を教えてください。ファイルは変更しないでください。
+```
+
+スキルだけをインストールした場合は、次のように呼び出します。
 
 ```text
 $japanese-nominalization-audit
@@ -63,9 +99,8 @@ $japanese-nominalization-audit
 ```
 
 このスキルは自動的には選択されません。
-Codex では、プロンプトに `$japanese-nominalization-audit` を含めて呼び出してください。
 README、仕様書、ADR、設計文書、運用手順、リリースノート、説明のためのコメントなどを作成または編集する作業であっても、それだけでは監査を行いません。
-`$japanese-nominalization-audit` を含めない通常の文章で監査を依頼するだけでは、明示的な呼び出しにはなりません。
+通常の文章で監査を依頼するだけでも、スキルを明示的に呼び出したことにはなりません。
 
 監査を行うタイミングと範囲は、ユーザーの指示に従います。
 現在の差分を確認する依頼であれば、その文章だけを対象にします。
@@ -75,6 +110,30 @@ README、仕様書、ADR、設計文書、運用手順、リリースノート�
 
 生成物、第三者が提供する文書、保管用のスナップショット、引用は除外します。
 生成元のテンプレートやプログラムを修正する場合も、許可された編集範囲に従います。
+
+### japanese-verb-collocation-audit と併用する
+
+[japanese-verb-collocation-audit](https://github.com/NotLeonian/japanese-verb-collocation-audit) は、動詞と主語や目的語などとの組み合わせが、助詞の使い方も含めて自然かどうか、処理の内容を正しく表しているかどうかを確認します。
+どちらのスキルも単独で使えます。
+片方を呼び出しても、もう片方は自動で呼び出されません。
+
+両方のスキルを単体でインストールした場合は、次のように指定します。
+
+```text
+$japanese-nominalization-audit $japanese-verb-collocation-audit
+
+今、次の文を確認して修正してください。
+この装置は、センサーの故障を検出すると、警告灯を点灯させ、ブザーを鳴らす仕様です。
+
+センサー故障検出時に警告灯とブザーを点灯します。
+```
+
+順序を指定しなかった場合は、まず「センサー故障検出時」を「センサーの故障を検出すると」と書き換えます。
+次に、もとの文にあった動詞と、書き換えたときに使った動詞の両方を確認します。
+「点灯します」は警告灯には使えますが、ブザーには使えません。
+そこで、次のように書き分けます。
+
+> センサーの故障を検出すると、警告灯を点灯させ、ブザーを鳴らします。
 
 ## このスキルが保証しないこと
 
@@ -109,35 +168,33 @@ README、仕様書、ADR、設計文書、運用手順、リリースノート�
 公開する前に JSON ファイルを検証し、Markdown とスキルの内容を確認します。
 
 ```console
-python3 -m json.tool .codex-plugin/plugin.json
+python3 -m json.tool plugin/.codex-plugin/plugin.json
 python3 -m json.tool .agents/plugins/marketplace.json
-python3 ~/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py .
 git diff --check
 ```
 
-プラグインの検証ツールを実行するには、Codex のシステムスキルと、それが利用する Python の依存関係が必要です。
-利用できない環境では省略できます。
-このツールは、収録しているスキルのマニフェストも確認します。
-
-この検証で確認できるのは、プラグインとスキルの静的な構成です。
-エージェントの動作を再現したり、日本語の用語が定着しているかどうかを判断したり、エージェントがスキルへ正しく従うことを証明したりはしません。
+これらのコマンドでは、JSON の構文と、今回の差分に行末の余分な空白などがないかを確認します。
+プラグインやスキルの構成は、次の節のテストで確認します。
 実際の動作を確認するときは、修正が必要な表現と、変更せずに残すべき定着した用語の両方を試してください。
 
 ## テスト
 
-Git の作業ツリーのルートで、リポジトリのテストを実行してください。
-テストでは Git と、`tests/requirements.txt` でバージョンを固定した Python パッケージを使います。
-先にパッケージをインストールしてください。
+Python 3.13 でリポジトリのルートに仮想環境 `.venv` を作成して有効にし、次のコマンドを実行してください。
 
 ```console
 python -m pip install --disable-pip-version-check -r tests/requirements.txt
 python -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-テストでは、JSON ファイルを解析できること、プラグインとマーケットプレイスのメタデータが一致すること、ホストがスキルを検出できる構成になっていること、`japanese-nominalization-audit` の主要な指示が残っていることを確認します。
+テストでは、`plugin/` にプラグインのマニフェスト、スキルの定義、呼び出し方を指定する設定ファイルだけが含まれていることを確認します。
+また、JSON ファイルを解析できること、プラグインとマーケットプレイスのメタデータが一致すること、ホストがスキルを検出できる構成になっていること、`japanese-nominalization-audit` の主要な指示が残っていることを確認します。
 Python の検査で使う設定が正しいことも確認します。
-Markdown 文書内の相対リンクを検査するときは、`.md` または `.markdown` という拡張子を大文字と小文字を区別せずに照合します。
-その条件に合うファイルのうち、Git が追跡しているものと、未追跡でも Git が無視していないものを作業ツリー全体から集め、リンク先が存在することを確認します。
+リンクの検査では、作業ツリーにあるファイルのうち、Git が追跡しているファイルと、未追跡でも Git が無視していないファイルを対象とします。
+対象のファイルから、拡張子が `.md` または `.markdown` の文書を選び、リンクを抽出します。
+拡張子の大文字と小文字は区別しません。
+
+リポジトリ内へのリンクは、検査の対象となるファイルか、そのようなファイルを含むディレクトリを指している必要があります。
+リンク先をたどる途中にあるシンボリックリンクやディレクトリについても、同じ条件を満たすかどうかを確認します。
 
 Markdown 文書へのハイパーリンクに空ではないフラグメントがある場合は、そのフラグメントが、見出しから生成したアンカーか、`<a name>` で明示したカスタムアンカーと一致することも確認します。
 見出しからアンカーを生成するときは、GitHub が公開している規則に従います。
@@ -149,8 +206,7 @@ ASCII のハイフンやアンダースコアなど、GitHub が残す文字を�
 HTML や SVG など、Markdown 以外のファイルが持つフラグメントは検査しません。
 ブラウザが本文中の文字列を探すために使う `#:~:text=example` 形式も検査しません。
 
-リンクは `markdown-it-py` の CommonMark preset で解析します。
-別の Markdown 拡張が必要な構文は解析しません。
+リンクを解析するときは、`markdown-it-py` の CommonMark プリセットで表と脚注の拡張機能を有効にします。
 テストの対象はリポジトリの構成と、スキルに含まれる静的な指示です。
 エージェントの動作は再現しないため、日本語の用語が定着しているかどうかを判断したり、エージェントがスキルに従うことを証明したりはしません。
 
@@ -172,13 +228,14 @@ japanese-nominalization-audit/
 ├── .agents/
 │   └── plugins/
 │       └── marketplace.json
-├── .codex-plugin/
-│   └── plugin.json
-├── skills/
-│   └── japanese-nominalization-audit/
-│       ├── agents/
-│       │   └── openai.yaml
-│       └── SKILL.md
+├── plugin/
+│   ├── .codex-plugin/
+│   │   └── plugin.json
+│   └── skills/
+│       └── japanese-nominalization-audit/
+│           ├── agents/
+│           │   └── openai.yaml
+│           └── SKILL.md
 ├── tests/
 │   ├── pyproject.toml
 │   ├── requirements.txt
@@ -193,8 +250,8 @@ japanese-nominalization-audit/
 └── SECURITY.md
 ```
 
-プラグインのメタデータは `.codex-plugin/plugin.json` にあります。
-マーケットプレイスの定義は `.agents/plugins/marketplace.json` にあり、スキルの指示は `skills/japanese-nominalization-audit/SKILL.md` にあります。
+プラグインのメタデータは `plugin/.codex-plugin/plugin.json` にあります。
+マーケットプレイスの定義は `.agents/plugins/marketplace.json` にあり、スキルの指示は [SKILL.md](plugin/skills/japanese-nominalization-audit/SKILL.md) にあります。
 
 ## 変更を提案する
 
