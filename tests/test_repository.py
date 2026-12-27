@@ -12,7 +12,7 @@ from contextlib import chdir
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path, PurePath, PureWindowsPath
-from stat import S_ISDIR, S_ISREG
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from tempfile import TemporaryDirectory
 from typing import ClassVar
 from unittest.mock import patch
@@ -139,11 +139,18 @@ def link_comparison_path(path: PurePath) -> PurePath:
 def links_are_listed(
     path: Path, root: Path, listed: set[Path], directories: set[Path]
 ) -> bool:
-    """Check each symlink and directory traversed during strict resolution."""
-    pending = deque(path.relative_to(root).parts)
+    """Check each component without following an unchecked symlink."""
+    # Strings are path components. A Path marks the end of a symlink's target.
+    pending: deque[str | Path] = deque(path.relative_to(root).parts)
+    destinations: dict[Path, Path | None] = {}
     current = root
     while pending:
         part = pending.popleft()
+        if isinstance(part, Path):
+            destinations[part] = current
+            continue
+        if current not in directories:
+            return False
         if part == "..":
             if current == root:
                 return False
@@ -151,9 +158,20 @@ def links_are_listed(
             continue
 
         child = current / part
-        if not child.is_symlink():
-            # Even a directory immediately followed by ".." must exist in Git.
-            if pending and child not in directories:
+        if child not in listed and child not in directories:
+            return False
+        if child in destinations:
+            destination = destinations[child]
+            if destination is None:  # A cycle in the current expansion.
+                return False
+            current = destination
+            continue
+        mode = child.lstat().st_mode
+        if not S_ISLNK(mode):
+            if S_ISDIR(mode):
+                if child not in directories or child.is_junction():
+                    return False
+            elif child not in listed or not S_ISREG(mode):
                 return False
             current = child
             continue
@@ -166,7 +184,11 @@ def links_are_listed(
                 return False
             current = root
             target = target.relative_to(base)
+        elif target.anchor:
+            return False
         # Expand the link before processing the rest of the path, including "..".
+        destinations[child] = None
+        pending.appendleft(child)
         pending.extendleft(reversed(target.parts))
     return True
 
@@ -216,8 +238,8 @@ def repository_paths(
     """Collect existing files Git can publish and the directories they populate."""
     root = root.resolve(strict=True)
     names = git_file_names(root)
-    files: set[Path] = set()
-    links: dict[Path, Path] = {}
+    # Collect all names before inspecting paths. A target can follow its link in Git.
+    listed: set[Path] = set()
     for raw_name in names.split(b"\0"):
         try:
             name = decode_name(raw_name)
@@ -229,34 +251,28 @@ def repository_paths(
             continue
         if relative.anchor or ".." in relative.parts:
             raise ValueError(f"Git returned an unsafe repository path: {relative}")
-        path = root / relative
-        try:
-            # resolve() can expand more links than the OS can follow in one lookup.
-            mode = path.stat().st_mode
-            # Non-strict resolution can collapse a missing directory followed by "..".
-            source = path.resolve(strict=True)
-            if source != path:
-                links[path] = source
-            elif S_ISREG(mode):
-                files.add(path)
-        except OSError as exc:
-            if not unusable_git_entry(exc):
-                raise
+        listed.add(root / relative)
 
-    # Removing an invalid link can leave its parent empty and invalidate other links.
+    # Removing a missing file or invalid link can leave its parent empty.
     while True:
-        listed = files | links.keys()
         directories = {
             root / parent
             for path in listed
             for parent in path.relative_to(root).parents
         }
         rejected: set[Path] = set()
-        for path, source in links.items():
+        for path in listed:
             try:
-                if (
-                    source not in files and source not in directories
-                ) or not links_are_listed(path, root, listed, directories):
+                if not links_are_listed(path, root, listed, directories):
+                    rejected.add(path)
+                    continue
+                # Only now follow the original path, enforcing the OS symlink limit.
+                mode = path.stat().st_mode
+                source = path.resolve(strict=True)
+                if not (
+                    (S_ISREG(mode) and source in listed)
+                    or (S_ISDIR(mode) and source != path and source in directories)
+                ):
                     rejected.add(path)
             except OSError as exc:
                 if not unusable_git_entry(exc):
@@ -264,8 +280,7 @@ def repository_paths(
                 rejected.add(path)
         if not rejected:
             return listed | directories
-        for path in rejected:
-            del links[path]
+        listed.difference_update(rejected)
 
 
 def read_markdown(document: Path, paths: set[Path]) -> str:
@@ -1519,6 +1534,57 @@ class DocumentationTests(unittest.TestCase):
                 [guide / "guide.md", root / "content/home.md"],
             )
 
+    def test_inventory_checks_symlinks_before_following_them(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            root.mkdir()
+            init_fixture_repository(root)
+            page = root / "README.md"
+            page.touch()
+            outside = root.parent / "private"
+            ignored = root / ".local"
+            for directory in (outside, ignored):
+                directory.mkdir()
+                (directory / "guide.md").touch()
+            try:
+                (root / "data").symlink_to(outside, target_is_directory=True)
+                (root / "chain").symlink_to(Path("data") / "guide.md")
+                (root / "local").symlink_to(Path(".local") / "guide.md")
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("Creating symlinks requires Windows privileges")
+                raise
+
+            # The index may still list files below a directory replaced by a link.
+            names = b"README.md\0data\0data/guide.md\0chain\0local\0"
+            stat = Path.stat
+            resolve = Path.resolve
+
+            def check_stat(path, *, follow_symlinks=True):
+                if (
+                    path.is_relative_to(outside)
+                    or path.is_relative_to(ignored)
+                    or path == root / "data/guide.md"
+                    or (
+                        follow_symlinks
+                        and path in {root / "data", root / "chain", root / "local"}
+                    )
+                ):
+                    raise PermissionError(errno.EACCES, "Access denied", str(path))
+                return stat(path, follow_symlinks=follow_symlinks)
+
+            def check_resolve(path, strict=False):
+                if path.is_relative_to(root.parent) and path not in {root, page}:
+                    self.fail(f"Prematurely resolved {path}")
+                return resolve(path, strict=strict)
+
+            with (
+                patch.object(subprocess, "check_output", return_value=names),
+                patch.object(Path, "stat", check_stat),
+                patch.object(Path, "resolve", check_resolve),
+            ):
+                self.assertEqual(repository_paths(root), {root, page})
+
     def test_markdown_symlinks_stay_within_git_inventory(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / "repo"
@@ -1548,6 +1614,9 @@ class DocumentationTests(unittest.TestCase):
                     (root / "broken.md").symlink_to("missing/../guide.md")
                 (root / "alias.md").symlink_to("guide.md")
                 (root / "chain.md").symlink_to("alias.md")
+                (root / "loop").symlink_to("loop")
+                (root / "here").symlink_to(".", target_is_directory=True)
+                (root / "twice.md").symlink_to(Path("here") / "here" / "guide.md")
                 (root / ".local/hidden").symlink_to(Path("..") / "guide.md")
                 (root / "via-ignored.md").symlink_to(Path(".local") / "hidden")
                 (root / "hidden-dir").symlink_to(".", target_is_directory=True)
@@ -1572,6 +1641,7 @@ class DocumentationTests(unittest.TestCase):
                 [root / "docs/pages/guide.md", root / "docs/index.md"],
             )
             self.assertNotIn(root / "excluded", paths)
+            self.assertNotIn(root / "loop", paths)
             if os.name == "posix":
                 self.assertNotIn(root / "broken.md", paths)
             self.assertNotIn(root / "unpopulated", paths)
@@ -1581,7 +1651,7 @@ class DocumentationTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         list(local_targets(root / name, paths))
                 read.assert_not_called()
-            for name in ("absolute.md", "alias.md", "chain.md"):
+            for name in ("absolute.md", "alias.md", "chain.md", "twice.md"):
                 self.assertEqual(
                     list(local_targets(root / name, paths)), [root / "next.md"]
                 )
