@@ -1,6 +1,6 @@
-markdown-it-py==4.2.0
+markdown-it-py==4.4.0
 mdit-py-plugins==0.8.0
 mdurl==0.1.2
-mypy==2.4.1
+mypy==2.5.0
 pyright==1.1.414
-ruff==0.17.3
+ruff==0.17.8
