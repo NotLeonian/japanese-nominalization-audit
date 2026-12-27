@@ -1,6 +1,6 @@
 {
 	"name": "japanese-nominalization-audit",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "Audit Japanese technical documentation for ad hoc compound nouns and excessive nominalization.",
 	"author": {
 		"name": "Not_Leonian",
@@ -25,7 +25,7 @@
 		"category": "Productivity",
 		"capabilities": [],
 		"defaultPrompt": [
-			"Use $japanese-nominalization-audit to review this Japanese technical documentation."
+			"$japanese-nominalization-audit:japanese-nominalization-audit Review this Japanese text without editing it."
 		]
 	}
 }
