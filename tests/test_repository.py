@@ -8,10 +8,11 @@ import unicodedata
 import unittest
 from collections import deque
 from collections.abc import Callable
+from contextlib import chdir
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path, PurePath, PureWindowsPath
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISREG
 from tempfile import TemporaryDirectory
 from typing import ClassVar
 from unittest.mock import patch
@@ -199,10 +200,21 @@ def git_file_names(root: Path) -> bytes:
     )
 
 
+def unusable_git_entry(error: OSError) -> bool:
+    """Ignore missing entries and broken paths, but surface access and I/O failures."""
+    return (
+        isinstance(error, (FileNotFoundError, NotADirectoryError))
+        or error.errno in {errno.ELOOP, errno.ENAMETOOLONG}
+        # Windows invalid name, overlong filename, or unresolvable symlink.
+        or getattr(error, "winerror", None) in {123, 206, 1921}
+    )
+
+
 def repository_paths(
     root: Path, *, decode_name: Callable[[bytes], str] = os.fsdecode
 ) -> set[Path]:
     """Collect existing files Git can publish and the directories they populate."""
+    root = root.resolve(strict=True)
     names = git_file_names(root)
     files: set[Path] = set()
     links: dict[Path, Path] = {}
@@ -227,9 +239,9 @@ def repository_paths(
                 links[path] = source
             elif S_ISREG(mode):
                 files.add(path)
-        except OSError:
-            # Git may list deleted files, broken links, or unusable filenames.
-            continue
+        except OSError as exc:
+            if not unusable_git_entry(exc):
+                raise
 
     # Removing an invalid link can leave its parent empty and invalidate other links.
     while True:
@@ -246,7 +258,9 @@ def repository_paths(
                     source not in files and source not in directories
                 ) or not links_are_listed(path, root, listed, directories):
                     rejected.add(path)
-            except OSError:
+            except OSError as exc:
+                if not unusable_git_entry(exc):
+                    raise
                 rejected.add(path)
         if not rejected:
             return listed | directories
@@ -631,8 +645,12 @@ def assert_path_is_inside(test_case, path, parent):
 
 def assert_local_markdown_links_resolve(test_case, documents, repository_root):
     anchors_by_document = {}
+    original_root = repository_root
+    repository_root = repository_root.resolve(strict=True)
     paths = repository_paths(repository_root)
     for document in documents:
+        if document.is_relative_to(original_root):
+            document = repository_root / document.relative_to(original_root)
         for destination, target in local_destinations(document, repository_root, paths):
             test_case.assertTrue(
                 target in paths,
@@ -727,17 +745,42 @@ class RepositoryStructureTests(unittest.TestCase):
             with self.subTest(path=relative_path):
                 self.assertTrue((ROOT / relative_path).is_file())
 
+    def assert_plugin_contents(self, root: Path, files: set[Path]) -> None:
+        directories = {
+            root / parent for path in files for parent in path.relative_to(root).parents
+        }
+        # Check parents first. iterdir propagates scan errors that rglob suppresses.
+        for directory in sorted(directories):
+            self.assertTrue(S_ISDIR(directory.lstat().st_mode), directory)
+            self.assertFalse(directory.is_junction(), directory)
+            expected = {
+                path for path in files | directories if path.parent == directory
+            }
+            self.assertEqual(set(directory.iterdir()), expected, directory)
+        for path in files:
+            self.assertTrue(S_ISREG(path.lstat().st_mode), path)
+
     def test_plugin_contains_only_distributable_files(self):
         # Codex copies the entire source directory, including Git-ignored files.
-        self.assertFalse(PLUGIN_ROOT.is_symlink())
-        files = set()
-        for path in PLUGIN_ROOT.rglob("*"):
-            self.assertFalse(path.is_symlink(), path)
-            if not path.is_dir():
-                files.add(path)
-        self.assertEqual(
-            files, {PLUGIN_MANIFEST_PATH, SKILL / "SKILL.md", SKILL_AGENT_CONFIG_PATH}
+        self.assert_plugin_contents(
+            PLUGIN_ROOT,
+            {PLUGIN_MANIFEST_PATH, SKILL / "SKILL.md", SKILL_AGENT_CONFIG_PATH},
         )
+
+    def test_plugin_rejects_unexpected_directories_and_scan_errors(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "plugin.json"
+            manifest.touch()
+            with (
+                patch.object(os, "scandir", side_effect=PermissionError),
+                self.assertRaises(PermissionError),
+            ):
+                self.assert_plugin_contents(root, {manifest})
+
+            (root / ".venv").mkdir()
+            with self.assertRaises(AssertionError):
+                self.assert_plugin_contents(root, {manifest})
 
 
 class ManifestTests(unittest.TestCase):
@@ -1281,6 +1324,39 @@ class DocumentationTests(unittest.TestCase):
             for name in (".", "docs", "docs/guide", "docs/guide/page.md"):
                 self.assertIn(root / name, paths)
 
+    def test_inventory_normalizes_the_repository_root(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            init_fixture_repository(root)
+            (root / "docs").mkdir()
+            page = root / "docs/guide.md"
+            page.write_text(
+                "# Guide\n\n[guide](/docs/guide.md#guide)\n", encoding="utf-8"
+            )
+            with chdir(root):
+                for spelling in (Path("."), root / "docs" / ".."):
+                    with self.subTest(root=spelling):
+                        documents = repository_markdown_documents(spelling)
+                        self.assertEqual(documents, [page])
+                        assert_local_markdown_links_resolve(self, documents, spelling)
+                        assert_local_markdown_links_resolve(
+                            self, [spelling / "docs/guide.md"], spelling
+                        )
+
+    def test_inventory_propagates_document_access_errors(self) -> None:
+        stat = Path.stat
+
+        def check_access(path, **kwargs):
+            if path == ROOT / "README.md":
+                raise PermissionError(errno.EACCES, "Access denied", str(path))
+            return stat(path, **kwargs)
+
+        with (
+            patch.object(Path, "stat", check_access),
+            self.assertRaises(PermissionError),
+        ):
+            repository_markdown_documents(ROOT)
+
     def test_non_utf8_git_entry_does_not_abort_inventory(self) -> None:
         files = b"README.md\0" + "日本語.txt".encode("cp932") + b"\0LICENSE\0"
 
@@ -1509,6 +1585,12 @@ class DocumentationTests(unittest.TestCase):
                 self.assertEqual(
                     list(local_targets(root / name, paths)), [root / "next.md"]
                 )
+
+            error = OSError(errno.EIO, "Cannot read symlink")
+            with patch(f"{__name__}.links_are_listed", side_effect=error):
+                with self.assertRaises(OSError) as raised:
+                    repository_paths(root)
+                self.assertIs(raised.exception, error)
 
     def test_document_inventory_uses_git_ignored_boundaries(self):
         with TemporaryDirectory() as temporary_directory:
