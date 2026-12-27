@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import chdir
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from html.parser import HTMLParser
 from pathlib import Path, PurePath, PureWindowsPath
 from stat import S_ISDIR, S_ISLNK, S_ISREG
@@ -26,9 +27,10 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "japanese-nominalization-audit"
 PLUGIN_ROOT = ROOT / "plugin"
 SKILL = PLUGIN_ROOT / "skills" / NAME
+WINDOWS_SHELL_PATTERNS = ("MINGW*", "MSYS*", "CYGWIN*", "*_NT-*")
 STANDALONE_INSTALL = f"""\
 case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+  {"|".join(WINDOWS_SHELL_PATTERNS)})
     echo "Use the Codex plugin on Windows." >&2
     false
     ;;
@@ -857,6 +859,20 @@ class RepositoryStructureTests(unittest.TestCase):
                 self.assert_plugin_contents(root, {manifest})
 
 
+def is_windows_shell(system: str) -> bool:
+    return any(fnmatchcase(system, pattern) for pattern in WINDOWS_SHELL_PATTERNS)
+
+
+def supports_standalone_installation() -> bool:
+    if os.name != "posix":
+        return False
+    # Cygwin and MSYS report POSIX. Use the same uname and PATH as install().
+    system = subprocess.check_output(
+        ["uname", "-s"], env={"PATH": os.defpath}, text=True
+    )
+    return not is_windows_shell(system.strip())
+
+
 class StandaloneInstallationCase(unittest.TestCase):
     def setUp(self) -> None:
         base = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -889,6 +905,13 @@ class StandaloneInstallationCase(unittest.TestCase):
 
 
 class GitBashInstallationTests(StandaloneInstallationCase):
+    def assert_plugin_recommended(
+        self, result: subprocess.CompletedProcess[bytes]
+    ) -> None:
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"plugin", result.stderr)
+        self.assertFalse(self.destination.parent.exists())
+
     def test_git_bash_recommends_the_plugin_before_creating_files(self) -> None:
         if os.name == "nt":
             git = shutil.which("git")
@@ -897,16 +920,30 @@ class GitBashInstallationTests(StandaloneInstallationCase):
             bash = Path(git).resolve().parent.parent / "usr/bin/bash.exe"
             if not bash.is_file():
                 self.skipTest("Git Bash is not installed alongside Git")
-            result = self.install(shell=str(bash))
+            self.assert_plugin_recommended(self.install(shell=str(bash)))
+        elif not supports_standalone_installation():
+            self.assert_plugin_recommended(self.install())
         else:
-            result = self.install(setup="uname() { echo MINGW64_NT-10.0; }\n")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"plugin", result.stderr)
-        self.assertFalse(self.destination.parent.exists())
+            for system in (
+                "MINGW64_NT-10.0",
+                "MSYS_NT-10.0",
+                "CYGWIN_NT-10.0",
+                "UCRT64_NT-10.0",
+            ):
+                with self.subTest(system=system):
+                    self.assertTrue(is_windows_shell(system))
+                    result = self.install(setup=f"uname() {{ echo {system}; }}\n")
+                    self.assert_plugin_recommended(result)
 
 
-@unittest.skipUnless(os.name == "posix", "Requires POSIX symbolic links")
 class StandaloneInstallationTests(StandaloneInstallationCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not supports_standalone_installation():
+            raise unittest.SkipTest(
+                "The standalone installer requires a non-Windows POSIX shell"
+            )
+
     def test_standalone_link_tracks_the_skill_and_policy(self) -> None:
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
