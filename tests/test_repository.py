@@ -2,6 +2,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import subprocess
 import tomllib
 import unicodedata
@@ -25,6 +26,20 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "japanese-nominalization-audit"
 PLUGIN_ROOT = ROOT / "plugin"
 SKILL = PLUGIN_ROOT / "skills" / NAME
+STANDALONE_INSTALL = f"""\
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+    echo "Use the Codex plugin on Windows." >&2
+    false
+    ;;
+  *)
+    skill="$PWD/{SKILL.relative_to(ROOT).as_posix()}"
+    test -f "$skill/SKILL.md" &&
+      test -f "$skill/agents/openai.yaml" &&
+      mkdir -p "$HOME/.agents/skills" &&
+      ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+esac"""
 PLUGIN_MANIFEST_PATH = PLUGIN_ROOT / ".codex-plugin" / "plugin.json"
 MARKETPLACE_PATH = ROOT / ".agents" / "plugins" / "marketplace.json"
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
@@ -842,6 +857,124 @@ class RepositoryStructureTests(unittest.TestCase):
                 self.assert_plugin_contents(root, {manifest})
 
 
+class StandaloneInstallationCase(unittest.TestCase):
+    def setUp(self) -> None:
+        base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.home = base / "test home"
+        self.home.mkdir()
+        self.checkout = base / "test checkout"
+        self.source = self.checkout / SKILL.relative_to(ROOT)
+        (self.source / "agents").mkdir(parents=True)
+        (self.source / "SKILL.md").write_bytes(b"original skill")
+        (self.source / "agents/openai.yaml").write_bytes(b"original policy")
+        self.destination = self.home / ".agents/skills" / NAME
+
+    def install(
+        self, shell: str = "/bin/sh", setup: str = ""
+    ) -> subprocess.CompletedProcess[bytes]:
+        # Only run the fixed commands checked against both READMEs.
+        env = {"HOME": str(self.home), "PATH": os.defpath}
+        if os.name == "nt":
+            env["SystemRoot"] = os.environ["SystemRoot"]
+            env["PATH"] = str(Path(shell).parent)
+        return subprocess.run(
+            [shell],
+            input=(setup + STANDALONE_INSTALL + "\n").encode(),
+            cwd=self.checkout,
+            check=False,
+            env=env,
+            capture_output=True,
+            timeout=10,
+        )
+
+
+class GitBashInstallationTests(StandaloneInstallationCase):
+    def test_git_bash_recommends_the_plugin_before_creating_files(self) -> None:
+        if os.name == "nt":
+            git = shutil.which("git")
+            if not git:
+                self.fail("Git is required to run the repository tests")
+            bash = Path(git).resolve().parent.parent / "usr/bin/bash.exe"
+            if not bash.is_file():
+                self.skipTest("Git Bash is not installed alongside Git")
+            result = self.install(shell=str(bash))
+        else:
+            result = self.install(setup="uname() { echo MINGW64_NT-10.0; }\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"plugin", result.stderr)
+        self.assertFalse(self.destination.parent.exists())
+
+
+@unittest.skipUnless(os.name == "posix", "Requires POSIX symbolic links")
+class StandaloneInstallationTests(StandaloneInstallationCase):
+    def test_standalone_link_tracks_the_skill_and_policy(self) -> None:
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.destination.is_symlink())
+        self.assertTrue(self.destination.samefile(self.source))
+        for name in ("SKILL.md", "agents/openai.yaml"):
+            (self.source / name).write_bytes(b"updated")
+            self.assertEqual((self.destination / name).read_bytes(), b"updated")
+
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertTrue(self.destination.samefile(self.source))
+        self.assertEqual(
+            set(self.source.iterdir()),
+            {self.source / "SKILL.md", self.source / "agents"},
+        )
+
+    def assert_installation_refused(self) -> None:
+        self.assertNotEqual(self.install().returncode, 0)
+        # A dangling symlink would also fail a normal exists() check.
+        self.assertFalse(self.destination.exists(follow_symlinks=False))
+
+    def test_old_skill_layout_requires_an_updated_checkout(self) -> None:
+        self.source.parent.rename(self.checkout / "skills")
+        self.assert_installation_refused()
+
+    def test_missing_skill_definition_prevents_link_creation(self) -> None:
+        (self.source / "SKILL.md").unlink()
+        self.assert_installation_refused()
+
+    def test_missing_invocation_policy_prevents_link_creation(self) -> None:
+        (self.source / "agents/openai.yaml").unlink()
+        self.assert_installation_refused()
+
+    def test_existing_copy_survives_migration(self) -> None:
+        (self.destination / ".git").mkdir(parents=True)
+        (self.destination / ".git/HEAD").write_bytes(b"history")
+        (self.destination / "SKILL.md").write_bytes(b"local edits")
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertFalse(self.destination.is_symlink())
+
+        backup = self.home / "saved copy"
+        self.destination.rename(backup)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.destination.samefile(self.source))
+        self.assertEqual(set(backup.iterdir()), {backup / ".git", backup / "SKILL.md"})
+        self.assertEqual((backup / ".git/HEAD").read_bytes(), b"history")
+        self.assertEqual((backup / "SKILL.md").read_bytes(), b"local edits")
+
+    def test_existing_file_is_not_overwritten(self) -> None:
+        self.destination.parent.mkdir(parents=True)
+        self.destination.write_bytes(b"local file")
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(self.destination.read_bytes(), b"local file")
+
+    def test_existing_symlink_is_not_replaced(self) -> None:
+        self.destination.parent.mkdir(parents=True)
+        target = self.home / "other skill"
+        self.destination.symlink_to(target, target_is_directory=True)
+        # Check both a dangling link and one pointing at a directory.
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(self.destination.readlink(), target)
+        target.mkdir()
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(self.destination.readlink(), target)
+        self.assertEqual(list(target.iterdir()), [])
+
+
 class ManifestTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1059,7 +1192,7 @@ class SkillTests(unittest.TestCase):
         self.assertNotRegex(fields["description"], r"[<>]")
         self.assertTrue(fields["compatibility"].strip())
         self.assertEqual(set(fields["metadata"]), {"version"})
-        self.assertEqual(fields["metadata"]["version"], "1.4.1")
+        self.assertEqual(fields["metadata"]["version"], "1.4.2")
         self.assertIsNotNone(SEMVER_PATTERN.fullmatch(fields["metadata"]["version"]))
         self.assertTrue(body)
 
@@ -1095,8 +1228,10 @@ class SkillTests(unittest.TestCase):
                 "Apply this audit only when the user explicitly selects this "
                 "skill through the host's skill invocation mechanism."
             ),
-            f"`${NAME}` for the standalone skill",
-            f"`${NAME}:{NAME}` for the plugin",
+            (
+                "In Codex, use the name shown by the skill picker "
+                f"(`${NAME}` or `${NAME}:{NAME}`)."
+            ),
             "Neither skill invokes the other.",
             (
                 "A plain-language request to use this skill does not count as "
@@ -1248,15 +1383,24 @@ class DocumentationTests(unittest.TestCase):
                     "https://github.com/NotLeonian/japanese-verb-collocation-audit",
                     links,
                 )
+                self.assertIn('codex plugin marketplace add "$PWD"', commands)
+                self.assertIn(f"codex plugin remove {NAME}@{NAME}", commands)
                 self.assertIn(f"codex plugin add {NAME}@{NAME}", commands)
                 self.assertIn(
-                    f"rsync -a --checksum --delete {SKILL.relative_to(ROOT).as_posix()}/ "
-                    f'"$HOME/.agents/skills/{NAME}/"',
-                    commands,
+                    STANDALONE_INSTALL,
+                    {
+                        token.content.strip()
+                        for token in MARKDOWN_PARSER.parse(markdown)
+                        if token.type == "fence" and token.info == "console"
+                    },
+                )
+                self.assertFalse(
+                    any("rsync" in line and "--delete" in line for line in commands)
                 )
                 self.assertIn(f"${NAME}:{NAME}", prompts)
                 self.assertIn(f"${NAME}", prompts)
-                self.assertIn(f"${NAME} $japanese-verb-collocation-audit", prompts)
+                other = "japanese-verb-collocation-audit"
+                self.assertIn(f"${NAME}:{NAME} ${other}:{other}", prompts)
                 self.assertIn(
                     "python3 -m json.tool plugin/.codex-plugin/plugin.json", commands
                 )

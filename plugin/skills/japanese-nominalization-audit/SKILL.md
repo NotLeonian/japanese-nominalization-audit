@@ -1,16 +1,16 @@
 ---
 name: japanese-nominalization-audit
-description: Detect and repair ad hoc compound nouns, compressed noun chains, and excessive nominalization in Japanese technical documentation, including unclear mixtures of Japanese and alphanumeric tokens. Use only when the user explicitly selects this skill through the host's skill invocation mechanism. In Codex, select `$japanese-nominalization-audit` when installed separately or `$japanese-nominalization-audit:japanese-nominalization-audit` when installed as a plugin. Never infer invocation from an ordinary drafting or editing task, a potential finding, or a plain-language request to use the skill. The user's instructions determine when to audit and what to examine. Do not audit existing documents without the user's instruction. Keep the review focused on nominalization problems. This skill has no dependency on another writing skill.
+description: Detect and repair ad hoc compound nouns, compressed noun chains, and excessive nominalization in Japanese technical documentation, including unclear mixtures of Japanese and alphanumeric tokens. Use only when the user explicitly selects this skill through the host's skill invocation mechanism. In Codex, use the name shown by the skill picker (`$japanese-nominalization-audit` or `$japanese-nominalization-audit:japanese-nominalization-audit`). Never infer invocation from an ordinary drafting or editing task, a potential finding, or a plain-language request to use the skill. The user's instructions determine when to audit and what to examine. Do not audit existing documents without the user's instruction. Keep the review focused on nominalization problems. This skill has no dependency on another writing skill.
 compatibility: Intended for ChatGPT, Codex, and other Agent Skills-compatible agents. Repository search and exact-phrase usage checks are recommended when available.
 metadata:
-  version: "1.4.1"
+  version: "1.4.2"
 ---
 
 # Japanese Nominalization Audit
 
 ## Invocation requirement
 
-Apply this audit only when the user explicitly selects this skill through the host's skill invocation mechanism. In Codex, select `$japanese-nominalization-audit` for the standalone skill or `$japanese-nominalization-audit:japanese-nominalization-audit` for the plugin.
+Apply this audit only when the user explicitly selects this skill through the host's skill invocation mechanism. In Codex, use the name shown by the skill picker (`$japanese-nominalization-audit` or `$japanese-nominalization-audit:japanese-nominalization-audit`).
 
 Do not infer authorization from drafting or editing Japanese prose, noticing a potential nominalization problem, or deciding that the audit would be useful. A plain-language request to use this skill does not count as explicit selection. Merely referring to, discussing, maintaining, installing, or configuring the skill does not select it. Without explicit selection through the host's skill invocation mechanism, do not inspect or modify prose under this skill.
 
