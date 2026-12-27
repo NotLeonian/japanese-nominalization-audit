@@ -7,6 +7,7 @@ import tomllib
 import unicodedata
 import unittest
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path, PurePath, PureWindowsPath
@@ -198,14 +199,16 @@ def git_file_names(root: Path) -> bytes:
     )
 
 
-def repository_paths(root: Path) -> set[Path]:
+def repository_paths(
+    root: Path, *, decode_name: Callable[[bytes], str] = os.fsdecode
+) -> set[Path]:
     """Collect existing files Git can publish and the directories they populate."""
     names = git_file_names(root)
     files: set[Path] = set()
     links: dict[Path, Path] = {}
     for raw_name in names.split(b"\0"):
         try:
-            name = os.fsdecode(raw_name)
+            name = decode_name(raw_name)
         except UnicodeDecodeError:
             # One unrepresentable index entry must not hide the remaining files.
             continue
@@ -1281,16 +1284,12 @@ class DocumentationTests(unittest.TestCase):
     def test_non_utf8_git_entry_does_not_abort_inventory(self) -> None:
         files = b"README.md\0" + "日本語.txt".encode("cp932") + b"\0LICENSE\0"
 
-        def windows_decode(value: bytes | str) -> str:
-            if isinstance(value, bytes):
-                return value.decode("utf-8", errors="surrogatepass")
-            return value
+        def windows_decode(value: bytes) -> str:
+            return value.decode("utf-8", errors="surrogatepass")
 
-        with (
-            patch.object(subprocess, "check_output", return_value=files) as listing,
-            patch.object(os, "fsdecode", windows_decode),
-        ):
-            paths = repository_paths(ROOT)
+        # Windows subprocess also uses os.fsdecode to convert its working directory.
+        with patch.object(subprocess, "check_output", return_value=files) as listing:
+            paths = repository_paths(ROOT, decode_name=windows_decode)
         self.assertIn("--cached", listing.call_args.args[0])
         self.assertIn(ROOT / "README.md", paths)
         self.assertIn(ROOT / "LICENSE", paths)
