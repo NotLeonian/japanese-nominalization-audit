@@ -15,7 +15,7 @@ from fnmatch import fnmatchcase
 from html.parser import HTMLParser
 from pathlib import Path, PurePath, PureWindowsPath
 from stat import S_ISDIR, S_ISLNK, S_ISREG
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from typing import ClassVar
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, unquote_to_bytes, urlsplit
@@ -899,10 +899,16 @@ def posix_installation_path() -> str:
     # before running the installer from the temporary checkout.
     directories = []
     for entry in os.get_exec_path():
-        directory = str(Path(entry).absolute())
-        # POSIX PATH cannot escape a colon introduced by the working directory.
-        if os.pathsep not in directory:
-            directories.append(directory)
+        directory = Path(entry).absolute()
+        # A symlink or ".." can lead out of a directory containing a colon.
+        # Preserve the original spelling whenever PATH can represent it.
+        if os.pathsep in str(directory):
+            try:
+                directory = directory.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+        if os.pathsep not in str(directory):
+            directories.append(str(directory))
 
     # Fill gaps in a restricted PATH without taking precedence over caller tools.
     path = os.pathsep.join(directories)
@@ -968,15 +974,23 @@ class StandaloneInstallationCase(unittest.TestCase):
             }
         else:
             env = posix_installation_env(str(self.home))
-        return subprocess.run(
-            [shell],
-            input=(setup + STANDALONE_INSTALL + "\n").encode(),
-            cwd=self.checkout,
-            check=False,
-            env=env,
-            capture_output=True,
-            timeout=INSTALLATION_TIMEOUT,
-        )
+        # A wrapper's background children can keep pipes open after the shell exits.
+        with TemporaryFile() as stdout, TemporaryFile() as stderr:
+            result = subprocess.run(
+                [shell],
+                input=(setup + STANDALONE_INSTALL + "\n").encode(),
+                cwd=self.checkout,
+                check=False,
+                env=env,
+                stdout=stdout,
+                stderr=stderr,
+                timeout=INSTALLATION_TIMEOUT,
+            )
+            stdout.seek(0)
+            stderr.seek(0)
+            result.stdout = stdout.read()
+            result.stderr = stderr.read()
+            return result
 
 
 class GitBashInstallationTests(StandaloneInstallationCase):
@@ -1149,6 +1163,40 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
             ):
                 with self.subTest(path=path), patch.dict(os.environ, PATH=path):
                     self.assertEqual(posix_installation_path(), expected)
+
+    def test_relative_path_can_leave_a_directory_containing_a_colon(self) -> None:
+        caller = self.home / "review:cwd/checkout"
+        caller.mkdir(parents=True)
+        # Resolve outside TMPDIR even if TMPDIR itself contains a colon.
+        tools = Path(POSIX_INSTALL_SHELL).parent.resolve(strict=True)
+        (self.home / "tools").symlink_to(tools, target_is_directory=True)
+        (caller / "jump").symlink_to(tools, target_is_directory=True)
+        (caller / "loop").symlink_to("loop")
+        original = posix_installation_path()
+        path = os.pathsep.join(
+            ("../../tools", "jump/..", "../../missing/../tools", "loop", original)
+        )
+        with chdir(caller), patch.dict(os.environ, PATH=path):
+            self.assertEqual(
+                posix_installation_path(),
+                os.pathsep.join((str(tools), str(tools.parent), original)),
+            )
+
+    def test_install_captures_output_without_waiting_for_pipe_eof(self) -> None:
+        # Check the output descriptors without starting a long-lived background job.
+        run = subprocess.run
+
+        def check_output(command, **kwargs):
+            for stream in ("stdout", "stderr"):
+                self.assertIn(stream, kwargs)
+                self.assertTrue(S_ISREG(os.fstat(kwargs[stream].fileno()).st_mode))
+            return run(command, **kwargs)
+
+        with patch.object(subprocess, "run", check_output):
+            result = self.install(setup="echo out\necho err >&2\nexit 7\n")
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, b"out\n")
+        self.assertEqual(result.stderr, b"err\n")
 
     def test_standalone_link_tracks_the_skill_and_policy(self) -> None:
         result = self.install()
