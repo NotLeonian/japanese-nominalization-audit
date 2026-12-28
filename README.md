@@ -52,8 +52,9 @@ separate compatibility decision.
 
 ## Installation
 
-Clone the repository and choose either the plugin or the standalone skill.
-The examples use Bash or Zsh.
+Clone the repository outside `~/.agents/skills/`. If you run Codex on Windows,
+install the [plugin](#plugin) using PowerShell. On macOS and Linux, use Bash
+or Zsh to install either the plugin or the standalone skill.
 
 ```console
 git clone https://github.com/NotLeonian/japanese-nominalization-audit.git
@@ -83,23 +84,69 @@ codex plugin add japanese-nominalization-audit@japanese-nominalization-audit
 
 ### Standalone skill
 
-Run these commands from the repository root to install or update the skill,
-including the explicit invocation policy in `agents/openai.yaml`.
+Use these commands only in a POSIX environment where your shell and Codex
+share the same home directory. If you use WSL, run both in the same WSL
+distribution.
 
-Back up any local edits first. The command overwrites changed files and
-deletes files absent from the source. If the destination is a symlink,
-update its target directly instead of running this command.
+Check that `HOME` contains the absolute path to your home directory.
+If `HOME` is unset, empty, or relative, the commands report an error and
+stop before creating any directories or links.
+
+If you run Codex on Windows or cannot create symbolic links, use the
+[plugin](#plugin). By default,
+[Git Bash copies the directory](https://gitforwindows.org/symbolic-links.html#creating-symbolic-links)
+when you run `ln -s`, so updates to the checkout would not reach Codex.
+
+Link the skill directory so Codex reads `SKILL.md` and the explicit
+invocation policy in `agents/openai.yaml` directly from the checkout.
+
+If you previously copied the skill or cloned the repository into
+`~/.agents/skills/japanese-nominalization-audit/`, move that directory to an
+unused location outside `~/.agents/skills/` first. Keep the entire
+directory, including local edits and any `.git/` directory. If you moved
+a checkout, update it to the latest version before creating the link.
+
+Run these commands once from the repository root. If either `SKILL.md`
+or `agents/openai.yaml` is missing, the commands stop before creating the
+link. If an entry with the same name already exists, `ln` leaves it
+untouched. Skip this step if the link already points to the intended
+skill directory.
 
 ```console
-mkdir -p "$HOME/.agents/skills"
-rsync -a --checksum --delete plugin/skills/japanese-nominalization-audit/ "$HOME/.agents/skills/japanese-nominalization-audit/"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+    echo "Use the Codex plugin on Windows." >&2
+    false
+    ;;
+  *) true ;;
+esac &&
+case "${HOME-}" in
+  /*)
+    skill="$PWD/plugin/skills/japanese-nominalization-audit"
+    test -f "$skill/SKILL.md" &&
+      test -f "$skill/agents/openai.yaml" &&
+      mkdir -p "$HOME/.agents/skills" &&
+      ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+  *)
+    echo "HOME must be an absolute path." >&2
+    false
+    ;;
+esac
 ```
+
+To update the skill, update the checkout in place and start a new Codex
+thread. The link also exposes uncommitted edits. Moving or deleting the
+checkout breaks the link.
 
 ## Usage
 
-Start a new Codex thread after installation. Select the skill and specify
-when to audit, which text to examine, and whether to edit it. For the plugin,
-use the qualified name.
+After installation, start a new Codex thread, type `$`, and select the skill.
+Specify when to audit, which text to examine, and whether to edit it.
+
+Codex shows the plugin name as a prefix for plugin installations. It can
+also show this prefix when the link points into the plugin directory.
+If you see the prefix, include it in the prompt.
 
 ```text
 $japanese-nominalization-audit:japanese-nominalization-audit
@@ -107,7 +154,7 @@ $japanese-nominalization-audit:japanese-nominalization-audit
 Review the current changes to README.ja.md now. Suggest corrections without editing the file.
 ```
 
-For the standalone skill, use the short name.
+If Codex shows the short name, use it as follows.
 
 ```text
 $japanese-nominalization-audit
@@ -136,11 +183,10 @@ within the authorized editing scope.
 [japanese-verb-collocation-audit](https://github.com/NotLeonian/japanese-verb-collocation-audit)
 checks how verbs combine with subjects, objects, particles, and other
 complements. Each skill works independently. To request both reviews,
-install and select both skills. For two standalone installations, use
-the following prompt.
+install and select both skills. This example includes both plugin prefixes.
 
 ```text
-$japanese-nominalization-audit $japanese-verb-collocation-audit
+$japanese-nominalization-audit:japanese-nominalization-audit $japanese-verb-collocation-audit:japanese-verb-collocation-audit
 
 Review the current changes to README.ja.md now. Correct unclear noun chains and inappropriate verb choices.
 ```

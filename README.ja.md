@@ -35,8 +35,9 @@
 
 ## インストール
 
-リポジトリを取得したら、プラグインをインストールするか、スキルだけをインストールするかを選んでください。
-以下は Bash や Zsh で実行する例です。
+リポジトリは `~/.agents/skills/` の外にクローンしてください。
+Windows で Codex を実行する場合は、PowerShell で[プラグイン](#プラグインをインストールする)をインストールしてください。
+macOS や Linux では、Bash や Zsh でプラグインをインストールするか、スキルだけをインストールするかを選べます。
 
 ```console
 git clone https://github.com/NotLeonian/japanese-nominalization-audit.git
@@ -65,24 +66,64 @@ codex plugin add japanese-nominalization-audit@japanese-nominalization-audit
 
 ### スキルだけをインストールする
 
-スキルだけをインストールする場合も、インストール済みのスキルを更新する場合も、リポジトリのルートで次のコマンドを実行します。
-`agents/openai.yaml` も一緒にコピーします。
-このファイルには、スキルが自動で選択されないようにする設定があります。
+この手順は、シェルと Codex が同じホームディレクトリを使う POSIX 環境向けです。
+WSL を使う場合は、シェルと Codex を同じディストリビューションで実行してください。
 
-`rsync` は、インストール先で編集したファイルを上書きし、コピー元にないファイルを削除します。
-残したい変更がある場合は、あらかじめバックアップを取ってください。
-インストール先がシンボリックリンクの場合は、このコマンドを実行せずにリンク先を直接更新してください。
+`HOME` にホームディレクトリの絶対パスが設定されていることを確認してください。
+`HOME` を設定していない場合や、値が空または相対パスの場合は、エラーを表示して終了します。
+その場合、ディレクトリやリンクは作成しません。
+
+Windows で Codex を実行する場合や、シンボリックリンクを作成できない場合は、[プラグイン](#プラグインをインストールする)を使ってください。
+Git Bash では、既定の設定で `ln -s` を実行すると[ディレクトリがコピーされます](https://gitforwindows.org/symbolic-links.html#creating-symbolic-links)。
+そのため、リポジトリを更新しても、コピーしたスキルには変更が反映されません。
+
+スキルのディレクトリを指すシンボリックリンクを作成すると、Codex はリポジトリ内の `SKILL.md` と `agents/openai.yaml` を直接読み込みます。
+`agents/openai.yaml` には、スキルが自動で選択されないようにする設定があります。
+
+`~/.agents/skills/japanese-nominalization-audit/` にスキルをコピーしたり、リポジトリをクローンしたりしている場合は、先にそのディレクトリを `~/.agents/skills/` の外に移してください。
+手元で編集したファイルや `.git/` を残すため、移動先には未使用のパスを指定し、ディレクトリごと移します。
+リポジトリを移した場合は、リンクを作成する前に、移動先でリポジトリを最新版に更新してください。
+
+リポジトリのルートで次のコマンドを一度だけ実行します。
+`SKILL.md` と `agents/openai.yaml` のどちらかが欠けている場合は、リンクを作成せずに終了します。
+同じ名前のファイルやディレクトリ、リンクがすでにある場合、`ln` は上書きせずに終了します。
+すでに目的のスキルにリンクしている場合は、この手順を省略してください。
 
 ```console
-mkdir -p "$HOME/.agents/skills"
-rsync -a --checksum --delete plugin/skills/japanese-nominalization-audit/ "$HOME/.agents/skills/japanese-nominalization-audit/"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+    echo "Use the Codex plugin on Windows." >&2
+    false
+    ;;
+  *) true ;;
+esac &&
+case "${HOME-}" in
+  /*)
+    skill="$PWD/plugin/skills/japanese-nominalization-audit"
+    test -f "$skill/SKILL.md" &&
+      test -f "$skill/agents/openai.yaml" &&
+      mkdir -p "$HOME/.agents/skills" &&
+      ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+  *)
+    echo "HOME must be an absolute path." >&2
+    false
+    ;;
+esac
 ```
+
+リポジトリを同じ場所で更新すると、新しい Codex スレッドで更新後のスキルを使えます。
+コミットしていない変更もスキルに反映されます。
+リポジトリを移動または削除すると、リンクが切れます。
 
 ## 使い方
 
-インストールした後は、新しい Codex スレッドを開始してください。
-スキルを指定し、いつ、どの文章を確認するか、修正も行うかを伝えます。
-プラグインとしてインストールした場合の例を示します。
+インストールした後は、新しい Codex スレッドで `$` を入力し、一覧からスキルを選んでください。
+いつ、どの文章を確認するか、修正も行うかを伝えます。
+
+プラグインをインストールすると、スキル名の前にプラグイン名が表示されます。
+スキルへのリンクを作成した場合も、同じ形式で表示されることがあります。
+その場合は、次のように呼び出します。
 
 ```text
 $japanese-nominalization-audit:japanese-nominalization-audit
@@ -90,7 +131,7 @@ $japanese-nominalization-audit:japanese-nominalization-audit
 今、README.ja.md の今回の差分だけを確認し、分かりにくい名詞化があれば修正案を教えてください。ファイルは変更しないでください。
 ```
 
-スキルだけをインストールした場合は、次のように呼び出します。
+一覧に短い名前が表示される場合は、その名前で呼び出します。
 
 ```text
 $japanese-nominalization-audit
@@ -117,10 +158,11 @@ README、仕様書、ADR、設計文書、運用手順、リリースノート�
 どちらのスキルも単独で使えます。
 片方を呼び出しても、もう片方は自動で呼び出されません。
 
-両方のスキルを単体でインストールした場合は、次のように指定します。
+併用する場合は、一覧から両方のスキルを選んでください。
+次の例では、どちらのスキルにもプラグイン名が付いています。
 
 ```text
-$japanese-nominalization-audit $japanese-verb-collocation-audit
+$japanese-nominalization-audit:japanese-nominalization-audit $japanese-verb-collocation-audit:japanese-verb-collocation-audit
 
 今、次の文を確認して修正してください。
 この装置は、センサーの故障を検出すると、警告灯を点灯させ、ブザーを鳴らす仕様です。

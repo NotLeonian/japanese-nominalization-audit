@@ -157,7 +157,10 @@ codex plugin marketplace add "$PWD"
 codex plugin add japanese-nominalization-audit@japanese-nominalization-audit
 ```
 
-Start a new Codex thread before testing an updated installation.
+Test the [standalone installation](README.md#standalone-skill) in a separate
+POSIX environment. For each installation, start a new Codex thread and select
+the skill by the name shown in Codex. The linked skill may also appear with
+the plugin prefix.
 
 ## Pull Requests
 
