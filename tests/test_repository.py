@@ -866,7 +866,12 @@ def is_windows_shell(system: str) -> bool:
 def git_bash_path(git: Path) -> Path:
     directory = git.resolve().parent
     root = directory.parent
-    if directory.name.lower() == "bin" and root.name.lower() in {"mingw32", "mingw64"}:
+    if directory.name.lower() == "bin" and root.name.lower() in {
+        "mingw32",
+        "mingw64",
+        "ucrt64",
+        "clangarm64",
+    }:
         root = root.parent
     return root / "usr/bin/bash.exe"
 
@@ -932,7 +937,14 @@ class GitBashInstallationTests(StandaloneInstallationCase):
         bash = root / "usr/bin/bash.exe"
         bash.parent.mkdir(parents=True)
         bash.touch()
-        for directory in ("cmd", "bin", "mingw64/bin", "mingw32/bin"):
+        for directory in (
+            "cmd",
+            "bin",
+            "mingw64/bin",
+            "mingw32/bin",
+            "ucrt64/bin",
+            "clangarm64/bin",
+        ):
             with self.subTest(directory=directory):
                 git = root / directory / "git.exe"
                 git.parent.mkdir(parents=True)
@@ -963,6 +975,7 @@ class GitBashInstallationTests(StandaloneInstallationCase):
                 "MSYS_NT-10.0",
                 "CYGWIN_NT-10.0",
                 "UCRT64_NT-10.0",
+                "CLANGARM64_NT-10.0",
             ):
                 with self.subTest(system=system):
                     self.assertTrue(is_windows_shell(system))
