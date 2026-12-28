@@ -4,19 +4,21 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 import unicodedata
 import unittest
 from collections import deque
 from collections.abc import Callable, Iterator
-from contextlib import chdir
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from html.parser import HTMLParser
 from pathlib import Path, PurePath, PureWindowsPath
 from stat import S_ISDIR, S_ISLNK, S_ISREG
 from tempfile import TemporaryDirectory, TemporaryFile
-from typing import ClassVar
+from typing import IO, ClassVar
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, unquote_to_bytes, urlsplit
 
@@ -954,6 +956,52 @@ def supports_standalone_installation() -> bool:
     return not is_windows_shell(system)
 
 
+@contextmanager
+def installation_output() -> Iterator[tuple[IO[bytes], Callable[[], bytes]]]:
+    """Capture bounded snapshots without moving the offset inherited by writers."""
+    with TemporaryFile() as stream:
+        fd = stream.fileno()
+        if sys.platform != "win32":
+            yield stream, lambda: os.pread(fd, os.fstat(fd).st_size, 0)
+            return
+
+        # O_TEMPORARY shares delete access but also requests deletion on close.
+        # Keep this independent reader open until all snapshots are complete.
+        flags = os.O_RDONLY | os.O_BINARY | os.O_TEMPORARY
+        with os.fdopen(os.open(stream.name, flags), "rb") as reader:
+
+            def snapshot() -> bytes:
+                size = os.fstat(fd).st_size
+                reader.seek(0)
+                return reader.read(size)
+
+            yield stream, snapshot
+
+
+class InstallationOutputTests(unittest.TestCase):
+    def test_snapshot_preserves_the_offset_of_a_concurrent_writer(self) -> None:
+        with (
+            installation_output() as (stream, snapshot),
+            os.fdopen(os.dup(stream.fileno()), "wb", buffering=0) as writer,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            self.assertEqual(snapshot(), b"")
+            writer.write(b"prefix")
+            fstat = os.fstat
+
+            # Schedule a write between the size check and the read, without sleeps.
+            def append_after_stat(fd: int) -> os.stat_result:
+                stat = fstat(fd)
+                if fd == stream.fileno():
+                    pool.submit(writer.write, b"suffix").result()
+                return stat
+
+            with patch.object(os, "fstat", append_after_stat):
+                self.assertEqual(snapshot(), b"prefix")
+            self.assertEqual(writer.tell(), len(b"prefixsuffix"))
+            self.assertEqual(snapshot(), b"prefixsuffix")
+
+
 class StandaloneInstallationCase(unittest.TestCase):
     def setUp(self) -> None:
         base = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -979,7 +1027,10 @@ class StandaloneInstallationCase(unittest.TestCase):
         else:
             env = posix_installation_env(str(self.home))
         # A wrapper's background children can keep pipes open after the shell exits.
-        with TemporaryFile() as stdout, TemporaryFile() as stderr:
+        with (
+            installation_output() as (stdout, read_stdout),
+            installation_output() as (stderr, read_stderr),
+        ):
             result = subprocess.run(
                 [shell],
                 input=(setup + STANDALONE_INSTALL + "\n").encode(),
@@ -990,10 +1041,8 @@ class StandaloneInstallationCase(unittest.TestCase):
                 stderr=stderr,
                 timeout=INSTALLATION_TIMEOUT,
             )
-            stdout.seek(0)
-            stderr.seek(0)
-            result.stdout = stdout.read()
-            result.stderr = stderr.read()
+            result.stdout = read_stdout()
+            result.stderr = read_stderr()
             return result
 
 
