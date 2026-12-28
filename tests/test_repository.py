@@ -903,6 +903,10 @@ def posix_installation_path() -> str:
         # A symlink or ".." can lead out of a directory containing a colon.
         # Preserve the original spelling whenever PATH can represent it.
         if os.pathsep in str(directory):
+            # Even strict resolution can collapse "locked/.." without checking
+            # whether the caller has search permission on "locked".
+            if not os.access(directory, os.X_OK):
+                continue
             try:
                 directory = directory.resolve(strict=True)
             except (OSError, RuntimeError):
@@ -1181,6 +1185,25 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
                 posix_installation_path(),
                 os.pathsep.join((str(tools), str(tools.parent), original)),
             )
+
+    def test_path_resolution_respects_intermediate_search_permissions(self) -> None:
+        caller = self.home / "review:cwd"
+        locked = caller / "locked"
+        locked.mkdir(parents=True)
+        self.addCleanup(locked.chmod, 0o700)
+        tools = Path(POSIX_INSTALL_SHELL).parent.resolve(strict=True)
+        (self.home / "tools").symlink_to(tools, target_is_directory=True)
+        original = posix_installation_path()
+        with (
+            chdir(caller),
+            patch.dict(os.environ, PATH=f"locked/../../tools:{original}"),
+        ):
+            locked.chmod(0o100)
+            self.assertEqual(posix_installation_path(), f"{tools}:{original}")
+            locked.chmod(0)
+            if os.access(locked, os.X_OK):
+                self.skipTest("The current user can search a mode-000 directory")
+            self.assertEqual(posix_installation_path(), original)
 
     def test_install_captures_output_without_waiting_for_pipe_eof(self) -> None:
         # Check the output descriptors without starting a long-lived background job.
