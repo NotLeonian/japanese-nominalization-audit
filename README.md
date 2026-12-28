@@ -88,6 +88,10 @@ Use these commands only in a POSIX environment where your shell and Codex
 share the same home directory. If you use WSL, run both in the same WSL
 distribution.
 
+Check that `HOME` contains the absolute path to your home directory.
+If `HOME` is unset, empty, or relative, the commands report an error and
+stop before creating any directories or links.
+
 If you run Codex on Windows or cannot create symbolic links, use the
 [plugin](#plugin). By default,
 [Git Bash copies the directory](https://gitforwindows.org/symbolic-links.html#creating-symbolic-links)
@@ -114,12 +118,19 @@ case "$(uname -s)" in
     echo "Use the Codex plugin on Windows." >&2
     false
     ;;
-  *)
+  *) true ;;
+esac &&
+case "${HOME-}" in
+  /*)
     skill="$PWD/plugin/skills/japanese-nominalization-audit"
     test -f "$skill/SKILL.md" &&
       test -f "$skill/agents/openai.yaml" &&
       mkdir -p "$HOME/.agents/skills" &&
       ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+  *)
+    echo "HOME must be an absolute path." >&2
+    false
     ;;
 esac
 ```

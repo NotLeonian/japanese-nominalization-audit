@@ -34,12 +34,19 @@ case "$(uname -s)" in
     echo "Use the Codex plugin on Windows." >&2
     false
     ;;
-  *)
+  *) true ;;
+esac &&
+case "${{HOME-}}" in
+  /*)
     skill="$PWD/{SKILL.relative_to(ROOT).as_posix()}"
     test -f "$skill/SKILL.md" &&
       test -f "$skill/agents/openai.yaml" &&
       mkdir -p "$HOME/.agents/skills" &&
       ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+  *)
+    echo "HOME must be an absolute path." >&2
+    false
     ;;
 esac"""
 PLUGIN_MANIFEST_PATH = PLUGIN_ROOT / ".codex-plugin" / "plugin.json"
@@ -1037,6 +1044,16 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
         self.assertNotEqual(self.install().returncode, 0)
         # A dangling symlink would also fail a normal exists() check.
         self.assertFalse(self.destination.exists(follow_symlinks=False))
+
+    def test_invalid_home_stops_before_creating_directories_or_links(self) -> None:
+        # Never let a regression write to /.agents, even when running as root.
+        probes = "mkdir() { echo mkdir; }\nln() { echo ln; }\n"
+        for setup in ("unset HOME", "HOME=''", "HOME=relative-home"):
+            with self.subTest(setup=setup):
+                result = self.install(setup=f"{probes}{setup}\n")
+                self.assertEqual(result.stdout, b"")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"HOME must be an absolute path", result.stderr)
 
     def test_old_skill_layout_requires_an_updated_checkout(self) -> None:
         self.source.parent.rename(self.checkout / "skills")

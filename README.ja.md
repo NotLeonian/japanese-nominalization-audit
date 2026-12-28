@@ -69,6 +69,10 @@ codex plugin add japanese-nominalization-audit@japanese-nominalization-audit
 この手順は、シェルと Codex が同じホームディレクトリを使う POSIX 環境向けです。
 WSL を使う場合は、シェルと Codex を同じディストリビューションで実行してください。
 
+`HOME` にホームディレクトリの絶対パスが設定されていることを確認してください。
+`HOME` を設定していない場合や、値が空または相対パスの場合は、エラーを表示して終了します。
+その場合、ディレクトリやリンクは作成しません。
+
 Windows で Codex を実行する場合や、シンボリックリンクを作成できない場合は、[プラグイン](#プラグインをインストールする)を使ってください。
 Git Bash では、既定の設定で `ln -s` を実行すると[ディレクトリがコピーされます](https://gitforwindows.org/symbolic-links.html#creating-symbolic-links)。
 そのため、リポジトリを更新しても、コピーしたスキルには変更が反映されません。
@@ -91,12 +95,19 @@ case "$(uname -s)" in
     echo "Use the Codex plugin on Windows." >&2
     false
     ;;
-  *)
+  *) true ;;
+esac &&
+case "${HOME-}" in
+  /*)
     skill="$PWD/plugin/skills/japanese-nominalization-audit"
     test -f "$skill/SKILL.md" &&
       test -f "$skill/agents/openai.yaml" &&
       mkdir -p "$HOME/.agents/skills" &&
       ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+  *)
+    echo "HOME must be an absolute path." >&2
+    false
     ;;
 esac
 ```
