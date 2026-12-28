@@ -15,7 +15,7 @@ from fnmatch import fnmatchcase
 from html.parser import HTMLParser
 from pathlib import Path, PurePath, PureWindowsPath
 from stat import S_ISDIR, S_ISLNK, S_ISREG
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from typing import ClassVar
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, unquote_to_bytes, urlsplit
@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "japanese-nominalization-audit"
 PLUGIN_ROOT = ROOT / "plugin"
 SKILL = PLUGIN_ROOT / "skills" / NAME
+POSIX_INSTALL_SHELL = "/bin/sh"
+INSTALLATION_TIMEOUT = 10
 WINDOWS_SHELL_PATTERNS = ("MINGW*", "MSYS*", "CYGWIN*", "*_NT-*")
 STANDALONE_INSTALL = f"""\
 case "$(uname -s)" in
@@ -870,39 +872,86 @@ def is_windows_shell(system: str) -> bool:
     return any(fnmatchcase(system, pattern) for pattern in WINDOWS_SHELL_PATTERNS)
 
 
-def git_bash_path(git: Path) -> Path:
+def git_bash_path(git: Path) -> Path | None:
     directory = git.resolve().parent
     root = directory.parent
+    # Prefer a local installation even if its root is named "usr" or "clang64".
+    roots = [root]
     if directory.name.lower() == "bin" and root.name.lower() in {
         "mingw32",
         "mingw64",
         "ucrt64",
         "clangarm64",
+        "clang64",
+        "clang32",
+        "usr",
     }:
-        root = root.parent
-    return root / "usr/bin/bash.exe"
+        roots.append(root.parent)
+    for candidate in roots:
+        bash = candidate / "usr/bin/bash.exe"
+        if bash.is_file():
+            return bash
+    return None
 
 
 def posix_installation_path() -> str:
-    # Preserve search order and anchor relative entries before changing cwd.
-    required = set()
-    for name in ("uname", "mkdir", "ln"):
-        executable = shutil.which(name)
-        if executable is None:
-            raise FileNotFoundError(f"Missing required utility: {name}")
-        required.add(Path(executable).absolute().parent)
-    directories = (Path(entry).absolute() for entry in os.get_exec_path())
-    return os.pathsep.join(str(path) for path in directories if path in required)
+    # Keep interpreters and helpers used by wrappers. Anchor relative entries
+    # before running the installer from the temporary checkout.
+    directories = []
+    for entry in os.get_exec_path():
+        directory = Path(entry).absolute()
+        # A symlink or ".." can lead out of a directory containing a colon.
+        # Preserve the original spelling whenever PATH can represent it.
+        if os.pathsep in str(directory):
+            # Even strict resolution can collapse "locked/.." without checking
+            # whether the caller has search permission on "locked".
+            if not os.access(directory, os.X_OK):
+                continue
+            try:
+                directory = directory.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+        if os.pathsep not in str(directory):
+            directories.append(str(directory))
+
+    # Fill gaps in a restricted PATH without taking precedence over caller tools.
+    path = os.pathsep.join(directories)
+    if all(shutil.which(name, path=path) for name in ("uname", "mkdir", "ln")):
+        return path
+    for entry in os.defpath.split(os.pathsep):
+        if entry not in directories:
+            directories.append(entry)
+    return os.pathsep.join(directories)
+
+
+def posix_installation_env(home: str) -> dict[str, str]:
+    return {"HOME": home, "PATH": posix_installation_path()}
 
 
 def supports_standalone_installation() -> bool:
     if os.name != "posix":
         return False
-    # Cygwin and MSYS report POSIX. Use the same uname and PATH as install().
-    system = subprocess.check_output(
-        ["uname", "-s"], env={"PATH": posix_installation_path()}, text=True
-    )
-    return not is_windows_shell(system.strip())
+    # Cygwin and MSYS report POSIX. Use the installer shell for command lookup
+    # and exec so the timeout stops uname even when the shell would fork.
+    with TemporaryDirectory() as home:
+        env = posix_installation_env(home)
+        try:
+            result = subprocess.run(
+                [POSIX_INSTALL_SHELL, "-c", "exec uname -s"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=INSTALLATION_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise unittest.SkipTest(
+                f"Cannot probe the installer shell: {error}"
+            ) from error
+    # The installer's case matches command substitution output regardless of status.
+    system = result.stdout.decode(errors="replace").rstrip("\n")
+    return not is_windows_shell(system)
 
 
 class StandaloneInstallationCase(unittest.TestCase):
@@ -918,28 +967,38 @@ class StandaloneInstallationCase(unittest.TestCase):
         self.destination = self.home / ".agents/skills" / NAME
 
     def install(
-        self, shell: str = "/bin/sh", setup: str = ""
+        self, shell: str = POSIX_INSTALL_SHELL, setup: str = ""
     ) -> subprocess.CompletedProcess[bytes]:
         # Only run the fixed commands checked against both READMEs.
-        env = {"HOME": str(self.home)}
         if os.name == "nt":
-            env["SystemRoot"] = os.environ["SystemRoot"]
-            env["PATH"] = str(Path(shell).parent)
+            env = {
+                "HOME": str(self.home),
+                "SystemRoot": os.environ["SystemRoot"],
+                "PATH": str(Path(shell).parent),
+            }
         else:
-            env["PATH"] = posix_installation_path()
-        return subprocess.run(
-            [shell],
-            input=(setup + STANDALONE_INSTALL + "\n").encode(),
-            cwd=self.checkout,
-            check=False,
-            env=env,
-            capture_output=True,
-            timeout=10,
-        )
+            env = posix_installation_env(str(self.home))
+        # A wrapper's background children can keep pipes open after the shell exits.
+        with TemporaryFile() as stdout, TemporaryFile() as stderr:
+            result = subprocess.run(
+                [shell],
+                input=(setup + STANDALONE_INSTALL + "\n").encode(),
+                cwd=self.checkout,
+                check=False,
+                env=env,
+                stdout=stdout,
+                stderr=stderr,
+                timeout=INSTALLATION_TIMEOUT,
+            )
+            stdout.seek(0)
+            stderr.seek(0)
+            result.stdout = stdout.read()
+            result.stderr = stderr.read()
+            return result
 
 
 class GitBashInstallationTests(StandaloneInstallationCase):
-    def test_git_bash_location_for_git_for_windows_layouts(self) -> None:
+    def test_git_bash_location_for_git_for_windows_and_msys2_layouts(self) -> None:
         root = self.checkout / "Git"
         bash = root / "usr/bin/bash.exe"
         bash.parent.mkdir(parents=True)
@@ -951,12 +1010,27 @@ class GitBashInstallationTests(StandaloneInstallationCase):
             "mingw32/bin",
             "ucrt64/bin",
             "clangarm64/bin",
+            "clang64/bin",
+            "clang32/bin",
+            "usr/bin",
         ):
             with self.subTest(directory=directory):
                 git = root / directory / "git.exe"
-                git.parent.mkdir(parents=True)
+                git.parent.mkdir(parents=True, exist_ok=True)
                 git.touch()
                 self.assertEqual(git_bash_path(git), bash)
+
+    def test_git_installation_root_can_be_named_usr(self) -> None:
+        root = self.checkout / "usr"
+        git = root / "bin/git.exe"
+        git.parent.mkdir(parents=True)
+        git.touch()
+        self.assertIsNone(git_bash_path(git))
+
+        bash = root / "usr/bin/bash.exe"
+        bash.parent.mkdir(parents=True)
+        bash.touch()
+        self.assertEqual(git_bash_path(git), bash)
 
     def assert_plugin_recommended(
         self, result: subprocess.CompletedProcess[bytes]
@@ -971,7 +1045,7 @@ class GitBashInstallationTests(StandaloneInstallationCase):
             if not git:
                 self.fail("Git is required to run the repository tests")
             bash = git_bash_path(Path(git))
-            if not bash.is_file():
+            if bash is None:
                 self.skipTest("Git Bash is not installed alongside Git")
             self.assert_plugin_recommended(self.install(shell=str(bash)))
         elif not supports_standalone_installation():
@@ -998,31 +1072,154 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
                 "The standalone installer requires a non-Windows POSIX shell"
             )
 
-    def test_utilities_outside_default_path_are_available_to_both_checks(self) -> None:
-        system = self.home / "system"
-        files = self.home / "files"
-        system.mkdir()
-        files.mkdir()
-        for directory, name in ((system, "uname"), (files, "mkdir"), (files, "ln")):
-            executable = shutil.which(name)
-            if not executable:
-                self.fail(f"Missing required utility: {name}")
-            (directory / name).symlink_to(Path(executable).absolute())
+    def test_platform_check_uses_the_installer_shell_and_a_temporary_home(self) -> None:
+        def check_probe(command, *, env, stdin, timeout, check, **kwargs):
+            self.assertEqual(command, [POSIX_INSTALL_SHELL, "-c", "exec uname -s"])
+            self.assertEqual(stdin, subprocess.DEVNULL)
+            self.assertEqual(timeout, 10)
+            self.assertFalse(check)
+            self.assertIn("HOME", env)
+            home = Path(env["HOME"])
+            self.assertTrue(home.is_absolute())
+            self.assertTrue(home.is_dir())
+            self.assertNotEqual(home, self.home)
+            return subprocess.CompletedProcess(command, 0, stdout=b"Linux\n")
 
-        search_path = os.pathsep.join((files.name, ".", system.name))
         with (
-            chdir(self.home),
-            patch.dict(os.environ, PATH=search_path),
-            patch.object(os, "defpath", str(self.home / "empty")),
+            patch.dict(os.environ, HOME=str(self.home)),
+            patch.object(subprocess, "run", side_effect=check_probe),
         ):
-            self.assertEqual(
-                posix_installation_path().split(os.pathsep), [str(files), str(system)]
-            )
             self.assertTrue(supports_standalone_installation())
-            result = self.install()
+
+    def test_platform_check_uses_uname_output_even_on_failure(self) -> None:
+        for status, output, supported in (
+            (1, b"Linux\n", True),
+            (1, b"MSYS_NT-10.0\n", False),
+            (127, b"", True),
+        ):
+            result = subprocess.CompletedProcess([], status, stdout=output)
+            with (
+                self.subTest(status=status, output=output),
+                patch.object(subprocess, "run", return_value=result),
+            ):
+                self.assertEqual(supports_standalone_installation(), supported)
+
+    def test_unavailable_platform_check_skips_installation(self) -> None:
+        for error in (
+            FileNotFoundError(POSIX_INSTALL_SHELL),
+            PermissionError(POSIX_INSTALL_SHELL),
+            subprocess.TimeoutExpired("uname -s", 10),
+        ):
+            with (
+                self.subTest(error=error),
+                patch.object(subprocess, "run", side_effect=error),
+                self.assertRaises(unittest.SkipTest),
+            ):
+                supports_standalone_installation()
+
+    def test_both_checks_preserve_path_for_wrapper_dependencies(self) -> None:
+        # Anchor relative entries outside TMPDIR, which may contain a colon.
+        # Keep the caller's tools first when running the actual commands.
+        original = posix_installation_path()
+        search_path = os.pathsep.join((original, "opt/helpers", "opt/tools"))
+        expected = os.pathsep.join((original, "/opt/helpers", "/opt/tools"))
+        with (
+            chdir("/"),
+            patch.dict(os.environ, PATH=search_path),
+            patch.object(subprocess, "run", wraps=subprocess.run) as probe,
+        ):
+            self.assertTrue(supports_standalone_installation())
+            self.assertEqual(probe.call_args.kwargs["env"]["PATH"], expected)
+            result = self.install(setup='printf "%s\\n" "$PATH"\n')
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith(os.fsencode(expected) + b"\n"))
         self.assertTrue(self.destination.is_symlink())
         self.assertTrue(self.destination.samefile(self.source))
+
+    def test_default_path_is_appended_only_for_missing_utilities(self) -> None:
+        # Simulate command lookup without embedding temporary paths in PATH.
+        def find_utility(name: str, *, path: str) -> str | None:
+            self.assertEqual(path, "/tools")
+            return None if name == missing else f"/tools/{name}"
+
+        for missing in (None, "uname", "mkdir", "ln"):
+            with (
+                self.subTest(missing=missing),
+                patch.dict(os.environ, PATH="/tools"),
+                patch.object(os, "defpath", "/defaults"),
+                patch.object(shutil, "which", find_utility),
+            ):
+                expected = "/tools" if missing is None else "/tools:/defaults"
+                self.assertEqual(posix_installation_path(), expected)
+
+    def test_colon_in_working_directory_does_not_split_path_entries(self) -> None:
+        original = posix_installation_path()
+        caller = self.home / "review:cwd"
+        caller.mkdir()
+        # These tools are visible via "." but cannot be put on the anchored PATH.
+        for name in ("uname", "mkdir", "ln"):
+            (caller / name).symlink_to(POSIX_INSTALL_SHELL)
+        with chdir(caller):
+            for path, expected in (
+                (f".:{original}", original),
+                ("bin:.:", os.defpath),
+                ("", os.defpath),
+            ):
+                with self.subTest(path=path), patch.dict(os.environ, PATH=path):
+                    self.assertEqual(posix_installation_path(), expected)
+
+    def test_relative_path_can_leave_a_directory_containing_a_colon(self) -> None:
+        caller = self.home / "review:cwd/checkout"
+        caller.mkdir(parents=True)
+        # Resolve outside TMPDIR even if TMPDIR itself contains a colon.
+        tools = Path(POSIX_INSTALL_SHELL).parent.resolve(strict=True)
+        (self.home / "tools").symlink_to(tools, target_is_directory=True)
+        (caller / "jump").symlink_to(tools, target_is_directory=True)
+        (caller / "loop").symlink_to("loop")
+        original = posix_installation_path()
+        path = os.pathsep.join(
+            ("../../tools", "jump/..", "../../missing/../tools", "loop", original)
+        )
+        with chdir(caller), patch.dict(os.environ, PATH=path):
+            self.assertEqual(
+                posix_installation_path(),
+                os.pathsep.join((str(tools), str(tools.parent), original)),
+            )
+
+    def test_path_resolution_respects_intermediate_search_permissions(self) -> None:
+        caller = self.home / "review:cwd"
+        locked = caller / "locked"
+        locked.mkdir(parents=True)
+        self.addCleanup(locked.chmod, 0o700)
+        tools = Path(POSIX_INSTALL_SHELL).parent.resolve(strict=True)
+        (self.home / "tools").symlink_to(tools, target_is_directory=True)
+        original = posix_installation_path()
+        with (
+            chdir(caller),
+            patch.dict(os.environ, PATH=f"locked/../../tools:{original}"),
+        ):
+            locked.chmod(0o100)
+            self.assertEqual(posix_installation_path(), f"{tools}:{original}")
+            locked.chmod(0)
+            if os.access(locked, os.X_OK):
+                self.skipTest("The current user can search a mode-000 directory")
+            self.assertEqual(posix_installation_path(), original)
+
+    def test_install_captures_output_without_waiting_for_pipe_eof(self) -> None:
+        # Check the output descriptors without starting a long-lived background job.
+        run = subprocess.run
+
+        def check_output(command, **kwargs):
+            for stream in ("stdout", "stderr"):
+                self.assertIn(stream, kwargs)
+                self.assertTrue(S_ISREG(os.fstat(kwargs[stream].fileno()).st_mode))
+            return run(command, **kwargs)
+
+        with patch.object(subprocess, "run", check_output):
+            result = self.install(setup="echo out\necho err >&2\nexit 7\n")
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, b"out\n")
+        self.assertEqual(result.stderr, b"err\n")
 
     def test_standalone_link_tracks_the_skill_and_policy(self) -> None:
         result = self.install()
@@ -1046,8 +1243,9 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
         self.assertFalse(self.destination.exists(follow_symlinks=False))
 
     def test_invalid_home_stops_before_creating_directories_or_links(self) -> None:
-        # Never let a regression write to /.agents, even when running as root.
-        probes = "mkdir() { echo mkdir; }\nln() { echo ln; }\n"
+        # Keep invalid HOME values away from external wrappers and prevent writes
+        # to /.agents even when running as root.
+        probes = "uname() { echo Linux; }\nmkdir() { echo mkdir; }\nln() { echo ln; }\n"
         for setup in ("unset HOME", "HOME=''", "HOME=relative-home"):
             with self.subTest(setup=setup):
                 result = self.install(setup=f"{probes}{setup}\n")
